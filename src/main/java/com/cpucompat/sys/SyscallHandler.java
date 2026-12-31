@@ -151,6 +151,19 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
+        if (arch == Arch.ARM32) {
+            return switch ((int) number) {
+                case 1 -> OP_EXIT;
+                case 3 -> OP_READ;
+                case 4 -> OP_WRITE;
+                case 6 -> OP_CLOSE;
+                case 45 -> OP_BRK;
+                case 91 -> OP_MUNMAP;
+                case 192 -> OP_MMAP;
+                case 248 -> OP_EXIT_GROUP;
+                default -> OP_UNKNOWN;
+            };
+        }
         if (arch == Arch.PPC32) {
             return switch ((int) number) {
                 case 1 -> OP_EXIT;
@@ -164,7 +177,7 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
-        // AArch64, ARM and RISC-V share the Linux asm-generic numbering.
+        // AArch64 and RISC-V share the Linux asm-generic numbering.
         return switch ((int) number) {
             case 57 -> OP_CLOSE;
             case 63 -> OP_READ;

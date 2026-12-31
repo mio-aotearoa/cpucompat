@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# Build benchmarks/bench.c for each guest architecture and compare cpucompat
+# with QEMU user mode. Full-system QEMU runs when a Linux kernel is available.
+# Requirements: Zig 0.14.1 (set ZIG=/path/to/zig). QEMU commands are optional.
+set -euo pipefail
+
+ZIG=${ZIG:-zig}
+ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OUT="$ROOT/target/bench"
+ARCHS=${ARCHS:-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
+SRC="$ROOT/benchmarks/bench.c"
+mkdir -p "$OUT"
+
+if [ -n "${CPUCOMPAT:-}" ]; then
+    read -r -a CPUCOMPAT_CMD <<< "$CPUCOMPAT"
+elif [ -f "$ROOT/target/cpucompat-0.1.0.jar" ]; then
+    CPUCOMPAT_CMD=(java -jar "$ROOT/target/cpucompat-0.1.0.jar")
+else
+    CPUCOMPAT_CMD=(cpucompat)
+fi
+
+compile_bench() {
+    local arch=$1
+    local elf="$OUT/bench-$arch.elf"
+    local common=(-ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static
+        -fno-pie -no-pie -O2 -fno-vectorize -fno-slp-vectorize
+        -Wl,--build-id=none "$SRC" -o "$elf")
+    case "$arch" in
+        x86_64)
+            "$ZIG" cc -target x86_64-linux-musl "${common[@]}" || return 1
+            ;;
+        x86_32)
+            "$ZIG" cc -target x86-linux-musl -march=i386 -mno-sse -mno-mmx "${common[@]}" || return 1
+            ;;
+        aarch64)
+            "$ZIG" cc -target aarch64-linux-musl -mcpu=generic "${common[@]}" || return 1
+            ;;
+        arm)
+            "$ZIG" cc -target arm-linux-musleabi -mcpu=cortex_a7 -marm -mfloat-abi=soft "${common[@]}" || return 1
+            ;;
+        riscv64)
+            "$ZIG" cc -target riscv64-linux-musl -mcpu=baseline_rv64-c -mabi=lp64 "${common[@]}" || return 1
+            ;;
+        riscv32)
+            "$ZIG" cc -target riscv32-linux-musl -mcpu=baseline_rv32-c -mabi=ilp32 "${common[@]}" || return 1
+            ;;
+        ppc)
+            "$ZIG" cc -target powerpc-linux-musl -mcpu=ppc "${common[@]}" || return 1
+            ;;
+        *)
+            echo "unknown benchmark architecture: $arch" >&2
+            return 1
+            ;;
+    esac
+    echo "$elf"
+}
+
+qemu_user_for() {
+    case "$1" in
+        x86_64) echo qemu-x86_64 ;;
+        x86_32) echo qemu-i386 ;;
+        aarch64) echo qemu-aarch64 ;;
+        arm) echo qemu-arm ;;
+        riscv64) echo qemu-riscv64 ;;
+        riscv32) echo qemu-riscv32 ;;
+        ppc) echo qemu-ppc ;;
+        *) return 1 ;;
+    esac
+}
+
+qemu_system_for() {
+    case "$1" in
+        x86_64) echo qemu-system-x86_64 ;;
+        aarch64) echo qemu-system-aarch64 ;;
+        arm) echo qemu-system-arm ;;
+        riscv64) echo qemu-system-riscv64 ;;
+        riscv32) echo qemu-system-riscv32 ;;
+        ppc) echo qemu-system-ppc ;;
+        *) return 1 ;;
+    esac
+}
+
+run_timed() {
+    local label=$1
+    shift
+    local start end code out
+    start=$(date +%s%N)
+    out=$("$@" 2>&1) && code=0 || code=$?
+    end=$(date +%s%N)
+    local ms=$(( (end - start) / 1000000 ))
+    local checksum
+    checksum=$(printf '%s\n' "$out" | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+' | head -1 || true)
+    printf '%-28s %8d ms  exit=%-3d %s\n' "$label" "$ms" "$code" "$checksum"
+}
+
+make_initramfs() {
+    local elf=$1
+    local image=$2
+    local dir
+    dir=$(mktemp -d)
+    cp "$elf" "$dir/init"
+    chmod +x "$dir/init"
+    (cd "$dir" && find . -print0 | cpio --null -o --format=newc 2>/dev/null | gzip -9) > "$image"
+    rm -rf "$dir"
+}
+
+for arch in $ARCHS; do
+    echo "== $arch =="
+    elf=$(compile_bench "$arch")
+
+    if [ -n "${BENCH_CPUCOMPAT:-1}" ] && [ "${BENCH_CPUCOMPAT:-1}" != 0 ]; then
+        run_timed "cpucompat" "${CPUCOMPAT_CMD[@]}" "$elf"
+    fi
+
+    qemu=$(qemu_user_for "$arch")
+    if command -v "$qemu" >/dev/null 2>&1 && [ "${BENCH_QEMU_USER:-1}" != 0 ]; then
+        run_timed "$qemu (user)" "$qemu" "$elf"
+    else
+        echo "skip $qemu: not installed"
+    fi
+
+    if [ "${BENCH_QEMU_SYSTEM:-1}" == 0 ]; then
+        continue
+    fi
+    system=$(qemu_system_for "$arch") || continue
+    if ! command -v "$system" >/dev/null 2>&1; then
+        echo "skip $system: not installed"
+        continue
+    fi
+    kernel=""
+    if [ -n "${BENCH_SYSTEM_KERNEL:-}" ]; then
+        kernel=$BENCH_SYSTEM_KERNEL
+    elif [ -n "${BENCH_SYSTEM_ARCH:-}" ] && [ "$BENCH_SYSTEM_ARCH" != "$arch" ]; then
+        kernel=""
+    elif [ "$arch" == "x86_64" ] && [ -r /run/booted-system/kernel ]; then
+        kernel=/run/booted-system/kernel
+    fi
+    if [ -z "$kernel" ] || [ ! -r "$kernel" ]; then
+        echo "skip $system: set BENCH_SYSTEM_KERNEL and BENCH_SYSTEM_ARCH=$arch"
+        continue
+    fi
+    initrd="$OUT/bench-$arch.cpio.gz"
+    make_initramfs "$elf" "$initrd"
+    console=ttyS0
+    if [ "$arch" == "arm" ] || [ "$arch" == "aarch64" ]; then
+        console=ttyAMA0
+    fi
+    append="console=$console rdinit=/init quiet panic=-1"
+    extra=()
+    case "$arch" in
+        x86_64) extra=(-cpu max) ;;
+        aarch64) extra=(-M virt -cpu cortex-a53) ;;
+        arm) extra=(-M virt -cpu cortex-a15) ;;
+        riscv64|riscv32) extra=(-M virt) ;;
+    esac
+    run_timed "$system (linux)" timeout 120s "$system" "${extra[@]}" -m 128 -nographic \
+        -no-reboot -kernel "$kernel" -initrd "$initrd" -append "$append"
+done

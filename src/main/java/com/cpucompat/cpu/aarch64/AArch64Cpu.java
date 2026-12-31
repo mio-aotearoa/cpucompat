@@ -455,6 +455,12 @@ public final class AArch64Cpu extends AbstractCpu {
                 long addend = readX(ra, sf);
                 long result = (o0 == 0 ? addend + product : addend - product) & mask;
                 writeX(rd, result, sf);
+            } else if (sf && (op31 == 1 || op31 == 5)) { // SMADDL/SMSUBL, UMADDL/UMSUBL
+                long a = readX(rn, false);
+                long b = readX(rm, false);
+                long product = op31 == 1 ? (long) (int) a * (long) (int) b : a * b;
+                long addend = readX(ra, true);
+                writeX(rd, o0 == 0 ? addend + product : addend - product, true);
             } else if (sf && op31 == 2) { // SMULH
                 writeX(rd, Math.multiplyHigh(readX(rn, true), readX(rm, true)), true);
             } else if (sf && op31 == 6) { // UMULH

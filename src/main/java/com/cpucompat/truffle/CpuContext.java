@@ -19,6 +19,7 @@ import com.cpucompat.sys.SyscallHandler;
 import com.oracle.truffle.api.TruffleLanguage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.Base64;
 import org.graalvm.options.OptionValues;
 
 /** One guest process: memory, initial stack, CPU and system calls. */
@@ -42,8 +43,12 @@ public final class CpuContext {
         int addressBits = elf.arch().addressBits();
         long stackTop = SyscallHandler.stackTop(addressBits);
         memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
+        String encodedEnv = options.get(CpuLanguage.GuestEnv);
+        String[] environment = encodedEnv == null || encodedEnv.isEmpty()
+                ? new String[0]
+                : new String(Base64.getDecoder().decode(encodedEnv), StandardCharsets.UTF_8).split("\u0000");
         long stackPointer = buildInitialStack(memory, stackTop, elf.entry(), addressBits,
-                elf.arch().littleEndian());
+                elf.arch().littleEndian(), environment);
 
         SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
                 env.err(), trace, addressBits);
@@ -83,13 +88,14 @@ public final class CpuContext {
     }
 
     private long buildInitialStack(Memory memory, long stackTop, long entry, int addressBits,
-                                   boolean littleEndian) {
+                                   boolean littleEndian, String[] environment) {
         String[] arguments = env.getApplicationArguments();
         if (arguments == null || arguments.length == 0) {
             arguments = new String[]{"program"};
         }
         int wordSize = addressBits == 32 ? 4 : 8;
         long[] argv = new long[arguments.length];
+        long[] envp = new long[environment.length];
         long cursor = stackTop;
         for (int i = 0; i < arguments.length; i++) {
             byte[] bytes = arguments[i].getBytes(StandardCharsets.UTF_8);
@@ -98,8 +104,15 @@ public final class CpuContext {
             memory.write8(cursor + bytes.length, 0);
             argv[i] = cursor;
         }
-        // argc, argv[argc] = NULL, envp[0] = NULL, three auxv pairs (pagesz, entry, null).
-        int words = 1 + arguments.length + 1 + 1 + 6;
+        for (int i = 0; i < environment.length; i++) {
+            byte[] bytes = environment[i].getBytes(StandardCharsets.UTF_8);
+            cursor -= bytes.length + 1;
+            memory.writeBytes(cursor, bytes);
+            memory.write8(cursor + bytes.length, 0);
+            envp[i] = cursor;
+        }
+        // argc, argv[argc] = NULL, envp[envc] = NULL, three auxv pairs (pagesz, entry, null).
+        int words = 1 + arguments.length + 1 + environment.length + 1 + 6;
         long sp = (cursor - (long) wordSize * words) & ~15L;
         long p = sp;
         writeWord(memory, p, arguments.length, wordSize, littleEndian);
@@ -110,7 +123,11 @@ public final class CpuContext {
         }
         writeWord(memory, p, 0, wordSize, littleEndian); // argv terminator
         p += wordSize;
-        writeWord(memory, p, 0, wordSize, littleEndian); // empty envp
+        for (long address : envp) {
+            writeWord(memory, p, address, wordSize, littleEndian);
+            p += wordSize;
+        }
+        writeWord(memory, p, 0, wordSize, littleEndian); // envp terminator
         p += wordSize;
         writeWord(memory, p, 6, wordSize, littleEndian); // AT_PAGESZ
         writeWord(memory, p + wordSize, Memory.PAGE_SIZE, wordSize, littleEndian);

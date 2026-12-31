@@ -781,7 +781,7 @@ public final class X86Cpu extends AbstractCpu {
         }
 
         // Legacy ALU block: 00..3D with low three bits 0..5.
-        if ((op & 0xC4) == 0 && (op & 7) <= 5) {
+        if ((op & 0xC0) == 0 && (op & 7) <= 5) {
             int aluOp = op >>> 3;
             int low = op & 7;
             if (low <= 1) { // ALU r/m, r
@@ -889,7 +889,7 @@ public final class X86Cpu extends AbstractCpu {
             case 0x69, 0x6B -> { // IMUL r, r/m, imm
                 ModRM m = decodeModRM(d, rex);
                 long imm = op == 0x6B ? (byte) d.u8() : readImm(opsize, d);
-                long result = imulThree(readReg(m.reg, opsize), readRM(m.rm, opsize, d), imm, opsize);
+                long result = imulThree(readRM(m.rm, opsize, d), imm, 1, opsize);
                 writeReg(m.reg, opsize, result);
                 pc = d.pos;
             }

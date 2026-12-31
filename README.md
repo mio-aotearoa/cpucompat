@@ -15,6 +15,9 @@ Requirements: JDK 21 or newer and Maven 3.9 or newer.
 ```sh
 mvn package
 java -jar target/cpucompat-0.1.0.jar examples/hello-x86_64.elf
+# or with Nix:
+nix build .#cpucompat
+./result/bin/cpucompat examples/hello-x86_64.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-x86_32.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-aarch64.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-arm.elf
@@ -61,6 +64,15 @@ try (Context context = Context.newBuilder("cpucompat")
 
 Truffle language options are `cpucompat.MaxSteps` and `cpucompat.Trace`.
 
+The CLI also accepts QEMU user-mode options: `-strace`, `-L PATH`, `-E VAR=VALUE`,
+`-U VAR`, `-0 ARGV0`, `-cpu MODEL`, `-singlestep`, `-one-insn-per-tb`, and
+`-version`. The Nix package installs wrapper names `cpucompat-qemu-x86_64`,
+`cpucompat-qemu-i386`, `cpucompat-qemu-aarch64`, `cpucompat-qemu-arm`,
+`cpucompat-qemu-riscv64`, `cpucompat-qemu-riscv32`, and `cpucompat-qemu-ppc`.
+Guest arguments and environment entries from `-E` are passed on the initial stack.
+`-L`, `-cpu`, `-d`, `-D`, `-B`, `-R`, `-p`, `-g`, `-G`, and single-step options
+are accepted for compatibility where the interpreter can ignore them.
+
 ## Pinned third-party test sources
 
 The Nix flake pins the RISC-V test repositories by commit revision:
@@ -78,6 +90,10 @@ nix flake update nixpkgs
 available. `flake.lock` must be committed so every checkout uses the same
 revisions. To override a source tree without Nix, set `RISCV_TESTS_SRC` and
 `RISCV_TEST_ENV_SRC` to local checkouts.
+
+No public official ARM A32 instruction suite comparable to `riscv-tests` was
+found. `ArmCpuTest` contains checked A32 vectors, and the benchmark script below
+also exercises the ARM core.
 
 ## What runs
 
@@ -207,25 +223,50 @@ The official `riscv-tests` user-level integer suites (`rv64ui`, `rv64um`,
 `rv32ui`, `rv32um`) are included as prebuilt ELF fixtures and run as JUnit
 dynamic tests.
 
+## Benchmark
+
+`benchmarks/bench.c` is a freestanding integer benchmark with a sieve, matrix
+multiply and CRC32. `scripts/benchmark.sh` builds it for all seven guest
+architectures with Zig and compares `cpucompat` with QEMU user mode. It also
+runs a QEMU full-system x86-64 Linux guest when a kernel is available. On this
+machine the host kernel is used through `/run/booted-system/kernel`; set
+`BENCH_SYSTEM_KERNEL` and `BENCH_SYSTEM_ARCH` to test another architecture.
+
+```sh
+ZIG=/path/to/zig scripts/benchmark.sh
+```
+
+All builds print the same checksum. For example, with QEMU in `PATH`:
+
+```
+cpucompat                        1028 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
+qemu-x86_64 (user)                 20 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
+qemu-system-x86_64 (linux)       3000 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
+```
+
+Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
+
 ## System calls
 
 The same operations are exposed under each architecture's Linux system call
 numbers:
 
-| Operation | x86-64 | x86-32 | AArch64 / ARM / RISC-V | PowerPC 32 |
-|---|---:|---:|---:|---:|
-| `read` (stdin only) | 0 | 3 | 63 | 3 |
-| `write` (stdout/stderr) | 1 | 4 | 64 | 4 |
-| `close` | 3 | 6 | 57 | 6 |
-| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) |
-| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 |
-| `brk` | 12 | 45 | 214 | 45 |
-| `exit` | 60 | 1 | 93 | 1 |
-| `exit_group` | 231 | 252 | 94 | 234 |
+| Operation | x86-64 | x86-32 | AArch64 | ARM | RISC-V | PowerPC 32 |
+|---|---:|---:|---:|---:|---:|---:|
+| `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 |
+| `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 |
+| `close` | 3 | 6 | 57 | 6 | 57 | 6 |
+| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) |
+| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 |
+| `brk` | 12 | 45 | 214 | 45 | 214 | 45 |
+| `exit` | 60 | 1 | 93 | 1 | 93 | 1 |
+| `exit_group` | 231 | 252 | 94 | 248 | 94 | 234 |
 
-`read` and `write` map directly to the host `InputStream`/`OutputStream` given
-to the Truffle context. Anonymous `mmap` returns memory from a fixed address
-range (`0x700000000000` for 64-bit, `0x40000000` for 32-bit). File-backed
+ARM uses the Linux EABI numbers (`write=4`, `exit=1`); AArch64 and RISC-V use
+asm-generic numbers. `read` and `write` map directly to the host
+`InputStream`/`OutputStream` given to the Truffle context. Anonymous `mmap`
+returns memory from a fixed address range (`0x700000000000` for 64-bit,
+`0x40000000` for 32-bit). File-backed
 `mmap`, `openat`, `fstat`, `ioctl`, signals, threads, `arch_prctl`, and other
 calls return `-ENOSYS` (or are reported as unsupported). x86-32 uses
 `int 0x80`; `sysenter` is not implemented.
@@ -276,7 +317,9 @@ src/test/resources/riscv-tests/  prebuilt official riscv-tests ELF fixtures
 examples/                   source and prebuilt ELF fixtures
 scripts/gen-elf-fixtures.py generator for the tiny hand-assembled fixtures
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
-flake.nix, flake.lock      pinned Nixpkgs and third-party test source inputs
+scripts/benchmark.sh       builds and compares the integer benchmark
+benchmarks/bench.c         freestanding sieve, matrix and CRC32 benchmark
+flake.nix, flake.lock      Nix package, pinned Nixpkgs and test source inputs
 ```
 
 ## Tests and examples

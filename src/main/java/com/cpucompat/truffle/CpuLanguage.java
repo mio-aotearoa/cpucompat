@@ -39,6 +39,12 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
             stability = OptionStability.STABLE)
     public static final OptionKey<Boolean> Trace = new OptionKey<>(false);
 
+    @Option(name = "GuestEnv",
+            help = "Base64-encoded NUL-separated guest environment entries (internal).",
+            category = OptionCategory.INTERNAL,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<String> GuestEnv = new OptionKey<>("");
+
     public CpuLanguage() {
     }
 

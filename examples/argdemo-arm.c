@@ -2,13 +2,13 @@ static long sys_write(long fd, const char *buf, long len) {
     register long r0 __asm__("r0") = fd;
     register long r1 __asm__("r1") = (long)buf;
     register long r2 __asm__("r2") = len;
-    register long r7 __asm__("r7") = 64;
+    register long r7 __asm__("r7") = 4;
     __asm__ volatile("svc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r7) : "memory");
     return r0;
 }
 static void sys_exit(long code) {
     register long r0 __asm__("r0") = code;
-    register long r7 __asm__("r7") = 93;
+    register long r7 __asm__("r7") = 1;
     __asm__ volatile("svc #0" :: "r"(r0), "r"(r7) : "memory");
     __builtin_unreachable();
 }

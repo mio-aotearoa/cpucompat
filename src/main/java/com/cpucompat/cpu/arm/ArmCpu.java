@@ -200,6 +200,9 @@ public final class ArmCpu extends AbstractCpu {
         if (execMultiply(insn, at)) {
             return;
         }
+        if (execBitField(insn, at)) {
+            return;
+        }
         if (execLoadStore(insn, at)) {
             return;
         }
@@ -411,7 +414,7 @@ public final class ArmCpu extends AbstractCpu {
             if (signed) {
                 product = sx(a, 32) * sx(b, 32);
             } else {
-                product = mulUnsigned(a, b);
+                product = (a & MASK) * (b & MASK);
             }
             if (accumulate) {
                 long acc = (readReg(rdHi, at) << 32) | readReg(rdLo, at);
@@ -426,19 +429,6 @@ public final class ArmCpu extends AbstractCpu {
             return true;
         }
         return false;
-    }
-
-    private static long mulUnsigned(long a, long b) {
-        long low = a * b;
-        long high = Math.multiplyHigh(a, b);
-        // multiplyHigh is signed; convert to the unsigned high word.
-        if (a < 0) {
-            high += b;
-        }
-        if (b < 0) {
-            high += a;
-        }
-        return (high << 32) | (low & MASK);
     }
 
     private boolean execMoveWide(long insn, long at) {
@@ -632,6 +622,34 @@ public final class ArmCpu extends AbstractCpu {
             case 2 -> sx(value, 16) & MASK;
             default -> value & 0xFFFFL;
         };
+        writeReg(rd, result, at);
+        return true;
+    }
+
+    private boolean execBitField(long insn, long at) {
+        if ((insn & 0x0FE0_0000L) != 0x07E0_0000L) {
+            return false;
+        }
+        int op = (int) ((insn >>> 21) & 0xF);
+        if (op != 13 && op != 14 && op != 15) {
+            return false;
+        }
+        int rd = (int) ((insn >>> 12) & 0xF);
+        int rn = (int) (insn & 0xF);
+        int lsb = (int) ((insn >>> 7) & 0x1F);
+        int width = (int) ((insn >>> 16) & 0x1F) + 1;
+        long mask = width == 32 ? MASK : ((1L << width) - 1) << lsb;
+        long source = readReg(rn, at);
+        long result;
+        if (op == 15) { // UBFX
+            result = (source >>> lsb) & (mask >>> lsb);
+        } else if (op == 13) { // SBFX
+            result = sx((source >>> lsb) & (mask >>> lsb), width) & MASK;
+        } else if (rn == 15) { // BFC
+            result = readReg(rd, at) & ~mask & MASK;
+        } else { // BFI
+            result = ((readReg(rd, at) & ~mask) | ((source << lsb) & mask)) & MASK;
+        }
         writeReg(rd, result, at);
         return true;
     }

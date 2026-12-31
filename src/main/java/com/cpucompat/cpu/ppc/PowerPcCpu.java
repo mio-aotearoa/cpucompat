@@ -407,31 +407,31 @@ public final class PowerPcCpu extends AbstractCpu {
                 setCrCompare(bf, r[raField], r[rb], true);
             }
             case 8 -> { // subfc
-                long a = ra(raField);
-                long b = r[rb];
+                long a = r[raField] & MASK;
+                long b = r[rb] & MASK;
                 r[rt] = (b - a) & MASK;
-                setCarry(Long.compareUnsigned(b & MASK, a & MASK) >= 0);
+                setCarry(Long.compareUnsigned(b, a) >= 0);
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 10 -> { // addc
-                long sum = ra(raField) + r[rb];
+                long sum = (r[raField] & MASK) + (r[rb] & MASK);
                 r[rt] = sum & MASK;
                 setCarry(sum > MASK);
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 40 -> { // subf
-                r[rt] = (r[rb] - ra(raField)) & MASK;
+                r[rt] = ((r[rb] & MASK) - (r[raField] & MASK)) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 138 -> { // adde
-                long sum = ra(raField) + r[rb] + (carry() ? 1 : 0);
+                long sum = (r[raField] & MASK) + (r[rb] & MASK) + (carry() ? 1 : 0);
                 r[rt] = sum & MASK;
                 setCarry(sum > MASK);
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 136 -> { // subfe
-                long a = ra(raField);
-                long b = r[rb];
+                long a = r[raField] & MASK;
+                long b = r[rb] & MASK;
                 long borrow = carry() ? 0 : 1;
                 long diff = b - a - borrow;
                 r[rt] = diff & MASK;
@@ -439,12 +439,12 @@ public final class PowerPcCpu extends AbstractCpu {
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 104 -> { // neg
-                long a = ra(raField);
+                long a = r[raField] & MASK;
                 r[rt] = (-a) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 266 -> { // add
-                r[rt] = (ra(raField) + r[rb]) & MASK;
+                r[rt] = ((r[raField] & MASK) + (r[rb] & MASK)) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 28 -> { // and
@@ -503,32 +503,33 @@ public final class PowerPcCpu extends AbstractCpu {
                 if (rc) setCrField(0, r[raField], 32);
             }
             case 235 -> { // mullw
-                r[rt] = ((int) ra(raField) * (int) r[rb]) & MASK;
+                r[rt] = ((int) r[raField] * (int) r[rb]) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 75 -> { // mulhw
-                long product = (long) (int) ra(raField) * (int) r[rb];
+                long product = (long) (int) r[raField] * (int) r[rb];
                 r[rt] = (product >> 32) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 11 -> { // mulhwu
-                r[rt] = unsignedHigh(ra(raField), r[rb]) & MASK;
+                r[rt] = unsignedHigh(r[raField], r[rb]) & MASK;
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 491 -> { // divw
                 int divisor = (int) r[rb];
+                int dividend = (int) r[raField];
                 if (divisor == 0) {
                     r[rt] = 0;
-                } else if ((int) ra(raField) == Integer.MIN_VALUE && divisor == -1) {
+                } else if (dividend == Integer.MIN_VALUE && divisor == -1) {
                     r[rt] = (long) Integer.MIN_VALUE & MASK;
                 } else {
-                    r[rt] = ((int) ra(raField) / divisor) & MASK;
+                    r[rt] = (dividend / divisor) & MASK;
                 }
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 459 -> { // divwu
                 long divisor = r[rb] & MASK;
-                r[rt] = divisor == 0 ? 0 : Long.divideUnsigned(ra(raField) & MASK, divisor);
+                r[rt] = divisor == 0 ? 0 : Long.divideUnsigned(r[raField] & MASK, divisor);
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 19 -> { // mfcr
@@ -661,10 +662,6 @@ public final class PowerPcCpu extends AbstractCpu {
     }
 
     private static long unsignedHigh(long a, long b) {
-        long low = (a & MASK) * (b & MASK);
-        long high = Math.multiplyHigh(a, b);
-        if (a < 0) high += b;
-        if (b < 0) high += a;
-        return high;
+        return ((a & MASK) * (b & MASK)) >>> 32;
     }
 }

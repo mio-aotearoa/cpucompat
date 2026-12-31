@@ -63,6 +63,23 @@ class CliIntegrationTest {
     }
 
     @Test
+    void qemuUserModeCompatibleOptions() {
+        Result traced = run("-strace", "-L", "/nonexistent", "-E", "FOO=bar",
+                "-U", "FOO", "-0", "custom", "examples/hello-arm.elf");
+        assertEquals(0, traced.exitCode, traced.err);
+        assertEquals("Hello from ARMv7\n", traced.out, traced.err);
+        assertTrue(traced.err.contains("[syscall]"), traced.err);
+
+        Result version = run("-version");
+        assertEquals(0, version.exitCode);
+        assertTrue(version.out.startsWith("cpucompat "), version.out);
+
+        Result ignored = run("-cpu", "cortex-a7", "-singlestep", "examples/hello-aarch64.elf");
+        assertEquals(0, ignored.exitCode, ignored.err);
+        assertEquals("Hello from AArch64\n", ignored.out, ignored.err);
+    }
+
+    @Test
     void stepLimitTraceAndUsageErrors() {
         Result limited = run("--max-steps", "1", "examples/hello-x86_64.elf");
         assertEquals(124, limited.exitCode);

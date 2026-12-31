@@ -33,6 +33,35 @@
     in
     {
       packages = forAllSystems (pkgs: {
+        cpucompat = pkgs.maven.buildMavenPackage rec {
+          pname = "cpucompat";
+          version = "0.1.0";
+          src = ./.;
+          mvnHash = "sha256-wYnBOvWJi0tlRkBC7W8YkN70wdWNrkLbqPvKa+tGSNU=";
+          doCheck = false;
+
+          nativeBuildInputs = [ pkgs.makeWrapper ];
+
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin $out/share/java
+            install -Dm644 target/${pname}-${version}.jar $out/share/java/cpucompat.jar
+            makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat \
+              --add-flags "-jar $out/share/java/cpucompat.jar"
+            for arch in x86_64 i386 aarch64 arm riscv64 riscv32 ppc; do
+              makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat-qemu-$arch \
+                --add-flags "-jar $out/share/java/cpucompat.jar"
+            done
+            runHook postInstall
+          '';
+
+          meta = {
+            description = "User-mode multi-architecture CPU interpreter on GraalVM Truffle";
+            license = pkgs.lib.licenses.mpl20;
+            mainProgram = "cpucompat";
+          };
+        };
+
         riscvTestsSrc = pkgs.runCommand "riscv-tests-src" { } ''
           mkdir -p $out
           cp -a ${riscv-tests}/. $out/
@@ -42,6 +71,13 @@
           mkdir -p $out
           cp -a ${riscv-test-env}/. $out/
         '';
+      });
+
+      apps = nixpkgs.lib.genAttrs systems (system: {
+        default = {
+          type = "app";
+          program = "${self.packages.${system}.cpucompat}/bin/cpucompat";
+        };
       });
     };
 }
