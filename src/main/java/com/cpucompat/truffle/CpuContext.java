@@ -1,0 +1,139 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+package com.cpucompat.truffle;
+
+import com.cpucompat.cpu.Cpu;
+import com.cpucompat.cpu.CpuException;
+import com.cpucompat.cpu.aarch64.AArch64Cpu;
+import com.cpucompat.cpu.arm.ArmCpu;
+import com.cpucompat.cpu.ppc.PowerPcCpu;
+import com.cpucompat.cpu.riscv.Riscv32Cpu;
+import com.cpucompat.cpu.riscv.RiscvCpu;
+import com.cpucompat.cpu.x86.X86Cpu;
+import com.cpucompat.elf.ElfLoader;
+import com.cpucompat.elf.LoadedElf;
+import com.cpucompat.memory.Memory;
+import com.cpucompat.memory.MemoryFault;
+import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.TruffleLanguage;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import org.graalvm.options.OptionValues;
+
+/** One guest process: memory, initial stack, CPU and system calls. */
+public final class CpuContext {
+    private static final long STACK_SIZE = 8L * 1024 * 1024;
+
+    private final TruffleLanguage.Env env;
+
+    CpuContext(TruffleLanguage.Env env) {
+        this.env = env;
+    }
+
+    public int runProgram(byte[] image) {
+        Memory memory = new Memory();
+        LoadedElf elf = ElfLoader.load(image, memory);
+
+        OptionValues options = env.getOptions();
+        long maxSteps = options.get(CpuLanguage.MaxSteps);
+        boolean trace = options.get(CpuLanguage.Trace);
+
+        int addressBits = elf.arch().addressBits();
+        long stackTop = SyscallHandler.stackTop(addressBits);
+        memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
+        long stackPointer = buildInitialStack(memory, stackTop, elf.entry(), addressBits,
+                elf.arch().littleEndian());
+
+        SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
+                env.err(), trace, addressBits);
+        Cpu cpu = switch (elf.arch()) {
+            case X86_64 -> new X86Cpu(memory, syscalls, false);
+            case X86_32 -> new X86Cpu(memory, syscalls, true);
+            case AARCH64 -> new AArch64Cpu(memory, syscalls);
+            case ARM32 -> new ArmCpu(memory, syscalls);
+            case RISCV64 -> new RiscvCpu(memory, syscalls);
+            case RISCV32 -> new Riscv32Cpu(memory, syscalls);
+            case PPC32 -> new PowerPcCpu(memory, syscalls);
+        };
+        cpu.init(elf.entry(), stackPointer);
+
+        long steps = 0;
+        while (!cpu.halted()) {
+            if (maxSteps > 0 && steps >= maxSteps) {
+                String message = "cpucompat: instruction limit reached (" + maxSteps
+                        + ") at pc 0x" + Long.toHexString(cpu.pc()) + "\n";
+                try {
+                    env.err().write(message.getBytes(StandardCharsets.UTF_8));
+                    env.err().flush();
+                } catch (IOException ignored) {
+                    // Nothing more can be reported if stderr is closed.
+                }
+                return 124;
+            }
+            try {
+                cpu.step();
+            } catch (MemoryFault fault) {
+                throw new CpuException("memory fault at pc 0x" + Long.toHexString(cpu.pc())
+                        + " (" + elf.arch().displayName() + "): " + fault.getMessage(), fault);
+            }
+            steps++;
+        }
+        return cpu.exitCode();
+    }
+
+    private long buildInitialStack(Memory memory, long stackTop, long entry, int addressBits,
+                                   boolean littleEndian) {
+        String[] arguments = env.getApplicationArguments();
+        if (arguments == null || arguments.length == 0) {
+            arguments = new String[]{"program"};
+        }
+        int wordSize = addressBits == 32 ? 4 : 8;
+        long[] argv = new long[arguments.length];
+        long cursor = stackTop;
+        for (int i = 0; i < arguments.length; i++) {
+            byte[] bytes = arguments[i].getBytes(StandardCharsets.UTF_8);
+            cursor -= bytes.length + 1;
+            memory.writeBytes(cursor, bytes);
+            memory.write8(cursor + bytes.length, 0);
+            argv[i] = cursor;
+        }
+        // argc, argv[argc] = NULL, envp[0] = NULL, three auxv pairs (pagesz, entry, null).
+        int words = 1 + arguments.length + 1 + 1 + 6;
+        long sp = (cursor - (long) wordSize * words) & ~15L;
+        long p = sp;
+        writeWord(memory, p, arguments.length, wordSize, littleEndian);
+        p += wordSize;
+        for (long address : argv) {
+            writeWord(memory, p, address, wordSize, littleEndian);
+            p += wordSize;
+        }
+        writeWord(memory, p, 0, wordSize, littleEndian); // argv terminator
+        p += wordSize;
+        writeWord(memory, p, 0, wordSize, littleEndian); // empty envp
+        p += wordSize;
+        writeWord(memory, p, 6, wordSize, littleEndian); // AT_PAGESZ
+        writeWord(memory, p + wordSize, Memory.PAGE_SIZE, wordSize, littleEndian);
+        writeWord(memory, p + 2L * wordSize, 9, wordSize, littleEndian); // AT_ENTRY
+        writeWord(memory, p + 3L * wordSize, entry, wordSize, littleEndian);
+        writeWord(memory, p + 4L * wordSize, 0, wordSize, littleEndian); // AT_NULL
+        writeWord(memory, p + 5L * wordSize, 0, wordSize, littleEndian);
+        return sp;
+    }
+
+    private static void writeWord(Memory memory, long address, long value, int wordSize,
+                                  boolean littleEndian) {
+        if (wordSize == 4) {
+            if (littleEndian) {
+                memory.write32(address, value);
+            } else {
+                memory.write32BE(address, value);
+            }
+        } else if (littleEndian) {
+            memory.write64(address, value);
+        } else {
+            memory.write64BE(address, value);
+        }
+    }
+
+}

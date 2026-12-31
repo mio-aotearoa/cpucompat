@@ -1,0 +1,89 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+package com.cpucompat.truffle;
+
+import com.oracle.truffle.api.CallTarget;
+import com.oracle.truffle.api.Option;
+import com.oracle.truffle.api.TruffleLanguage;
+import com.oracle.truffle.api.frame.VirtualFrame;
+import com.oracle.truffle.api.nodes.RootNode;
+import com.oracle.truffle.api.source.Source;
+import org.graalvm.options.OptionCategory;
+import org.graalvm.options.OptionKey;
+import org.graalvm.options.OptionStability;
+
+/**
+ * Truffle language entry point. A source is a static ELF64 executable. One
+ * root call target runs the whole guest program on an interpreter instance.
+ */
+@TruffleLanguage.Registration(
+        id = CpuLanguage.ID,
+        name = "cpucompat",
+        version = "0.1.0",
+        defaultMimeType = CpuLanguage.MIME_TYPE,
+        byteMimeTypes = {CpuLanguage.MIME_TYPE})
+public final class CpuLanguage extends TruffleLanguage<CpuContext> {
+    public static final String ID = "cpucompat";
+    public static final String MIME_TYPE = "application/x-cpucompat-elf";
+
+    @Option(name = "MaxSteps",
+            help = "Maximum number of guest instructions to execute (0 means no limit).",
+            category = OptionCategory.USER,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<Long> MaxSteps = new OptionKey<>(100_000_000L);
+
+    @Option(name = "Trace",
+            help = "Write each guest system call to standard error.",
+            category = OptionCategory.USER,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<Boolean> Trace = new OptionKey<>(false);
+
+    public CpuLanguage() {
+    }
+
+    static CpuContext currentContext() {
+        return getCurrentContext(CpuLanguage.class);
+    }
+
+    @Override
+    protected org.graalvm.options.OptionDescriptors getOptionDescriptors() {
+        return new CpuLanguageOptionDescriptors();
+    }
+
+    @Override
+    protected CpuContext createContext(Env env) {
+        return new CpuContext(env);
+    }
+
+    @Override
+    protected CallTarget parse(ParsingRequest request) {
+        Source source = request.getSource();
+        byte[] image = source.getBytes().toByteArray();
+        return new CpuRootNode(this, image).getCallTarget();
+    }
+
+    private static final class CpuRootNode extends RootNode {
+        private final byte[] image;
+
+        CpuRootNode(CpuLanguage language, byte[] image) {
+            super(language);
+            this.image = image;
+        }
+
+        @Override
+        public Object execute(VirtualFrame frame) {
+            return CpuLanguage.currentContext().runProgram(image);
+        }
+
+        @Override
+        public String getName() {
+            return "cpucompat-program";
+        }
+
+        @Override
+        public String toString() {
+            return "cpucompat-program";
+        }
+    }
+}

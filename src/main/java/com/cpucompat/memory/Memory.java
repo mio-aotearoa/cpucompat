@@ -1,0 +1,164 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+package com.cpucompat.memory;
+
+import java.util.HashMap;
+import java.util.Map;
+
+/**
+ * Sparse little-endian guest memory. Pages are 4 KiB and allocated on demand.
+ * An access to a page that was never mapped raises {@link MemoryFault}.
+ */
+public final class Memory {
+    public static final int PAGE_SHIFT = 12;
+    public static final int PAGE_SIZE = 1 << PAGE_SHIFT;
+    public static final long PAGE_MASK = PAGE_SIZE - 1;
+
+    private final Map<Long, byte[]> pages = new HashMap<>();
+
+    public static long alignDown(long value) {
+        return value & ~PAGE_MASK;
+    }
+
+    public static long alignUp(long value) {
+        return (value + PAGE_MASK) & ~PAGE_MASK;
+    }
+
+    public void mapRegion(long start, long size) {
+        if (size <= 0) {
+            return;
+        }
+        long first = start >>> PAGE_SHIFT;
+        long last = (start + size - 1) >>> PAGE_SHIFT;
+        if (Long.compareUnsigned(last, first) < 0) {
+            throw new IllegalArgumentException("region wraps address space");
+        }
+        for (long page = first; ; page++) {
+            pages.computeIfAbsent(page, k -> new byte[PAGE_SIZE]);
+            if (page == last) {
+                break;
+            }
+        }
+    }
+
+    public boolean isMapped(long address) {
+        return pages.containsKey(address >>> PAGE_SHIFT);
+    }
+
+    private byte[] page(long address, boolean write, int size) {
+        byte[] page = pages.get(address >>> PAGE_SHIFT);
+        if (page == null) {
+            throw new MemoryFault(address, write, size);
+        }
+        return page;
+    }
+
+    public int read8(long address) {
+        byte[] p = page(address, false, 1);
+        return p[(int) (address & PAGE_MASK)] & 0xFF;
+    }
+
+    public int read16(long address) {
+        return read8(address) | (read8(address + 1) << 8);
+    }
+
+    public long read32(long address) {
+        return (read8(address)
+                | (read8(address + 1) << 8)
+                | (read8(address + 2) << 16)
+                | ((long) read8(address + 3) << 24)) & 0xFFFF_FFFFL;
+    }
+
+    public long read64(long address) {
+        return read32(address) | (read32(address + 4) << 32);
+    }
+
+    public void write8(long address, int value) {
+        byte[] p = page(address, true, 1);
+        p[(int) (address & PAGE_MASK)] = (byte) value;
+    }
+
+    public void write16(long address, int value) {
+        write8(address, value);
+        write8(address + 1, value >>> 8);
+    }
+
+    public void write32(long address, long value) {
+        write8(address, (int) value);
+        write8(address + 1, (int) (value >>> 8));
+        write8(address + 2, (int) (value >>> 16));
+        write8(address + 3, (int) (value >>> 24));
+    }
+
+    public void write64(long address, long value) {
+        write32(address, value);
+        write32(address + 4, value >>> 32);
+    }
+
+    public int read16BE(long address) {
+        return (read8(address) << 8) | read8(address + 1);
+    }
+
+    public long read32BE(long address) {
+        return ((long) read8(address) << 24)
+                | (read8(address + 1) << 16)
+                | (read8(address + 2) << 8)
+                | read8(address + 3);
+    }
+
+    public long read64BE(long address) {
+        return (read32BE(address) << 32) | read32BE(address + 4);
+    }
+
+    public void write16BE(long address, int value) {
+        write8(address, value >>> 8);
+        write8(address + 1, value);
+    }
+
+    public void write32BE(long address, long value) {
+        write8(address, (int) (value >>> 24));
+        write8(address + 1, (int) (value >>> 16));
+        write8(address + 2, (int) (value >>> 8));
+        write8(address + 3, (int) value);
+    }
+
+    public void write64BE(long address, long value) {
+        write32BE(address, value >>> 32);
+        write32BE(address + 4, value);
+    }
+
+    public byte[] readBytes(long address, int length) {
+        byte[] result = new byte[length];
+        readBytes(address, result, 0, length);
+        return result;
+    }
+
+    public void readBytes(long address, byte[] destination, int offset, int length) {
+        int done = 0;
+        while (done < length) {
+            long current = address + done;
+            byte[] p = page(current, false, length);
+            int inPage = (int) (current & PAGE_MASK);
+            int chunk = Math.min(length - done, PAGE_SIZE - inPage);
+            System.arraycopy(p, inPage, destination, offset + done, chunk);
+            done += chunk;
+        }
+    }
+
+    public void writeBytes(long address, byte[] source, int offset, int length) {
+        int done = 0;
+        while (done < length) {
+            long current = address + done;
+            byte[] p = page(current, true, length);
+            int inPage = (int) (current & PAGE_MASK);
+            int chunk = Math.min(length - done, PAGE_SIZE - inPage);
+            System.arraycopy(source, offset + done, p, inPage, chunk);
+            done += chunk;
+        }
+    }
+
+    public void writeBytes(long address, byte[] source) {
+        writeBytes(address, source, 0, source.length);
+    }
+}

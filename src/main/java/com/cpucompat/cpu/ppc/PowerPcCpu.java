@@ -1,0 +1,670 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+package com.cpucompat.cpu.ppc;
+
+import com.cpucompat.Arch;
+import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuException;
+import com.cpucompat.memory.Memory;
+import com.cpucompat.sys.SyscallHandler;
+
+/**
+ * Big-endian 32-bit PowerPC interpreter (user mode, Linux system calls).
+ * It implements the integer instruction subset used by C compilers: D/X-form
+ * arithmetic and logical operations, rotate/mask, compare, branches, loads and
+ * stores, SPR access and carry conditions. Floating point, AltiVec, 64-bit
+ * instructions and privileged state are not implemented.
+ */
+public final class PowerPcCpu extends AbstractCpu {
+    private static final long MASK = 0xFFFF_FFFFL;
+    private static final int LR = 8;
+    private static final int CTR = 9;
+    private static final long CA = 0x2000_0000L;
+
+    private final long[] r = new long[32];
+    private long lr;
+    private long ctr;
+    private long cr;
+    private long xer;
+
+    public PowerPcCpu(Memory memory, SyscallHandler syscalls) {
+        super(memory, syscalls);
+    }
+
+    @Override
+    public Arch arch() {
+        return Arch.PPC32;
+    }
+
+    @Override
+    public void init(long entry, long stackPointer) {
+        java.util.Arrays.fill(r, 0);
+        pc = entry & MASK;
+        r[1] = stackPointer & MASK;
+        lr = 0;
+        ctr = 0;
+        cr = 0;
+        xer = 0;
+    }
+
+    @Override
+    public long register(int index) {
+        return r[index];
+    }
+
+    private long ra(int field) {
+        return field == 0 ? 0 : r[field];
+    }
+
+    private boolean carry() {
+        return (xer & CA) != 0;
+    }
+
+    private void setCarry(boolean value) {
+        if (value) {
+            xer |= CA;
+        } else {
+            xer &= ~CA;
+        }
+    }
+
+    private boolean crBit(int bi) {
+        return ((cr >>> (31 - bi)) & 1) != 0;
+    }
+
+    private void setCrField(int bf, long result, int bits) {
+        int shift = 28 - 4 * bf;
+        long field = 0;
+        if (bits == 32) {
+            int v = (int) (result & MASK);
+            if (v < 0) field |= 0x8;
+            if (v > 0) field |= 0x4;
+            if (v == 0) field |= 0x2;
+        }
+        cr = (cr & ~(0xFL << shift)) | (field << shift);
+    }
+
+    private void setCrCompare(int bf, long a, long b, boolean unsigned) {
+        int shift = 28 - 4 * bf;
+        long field = 0;
+        int cmp;
+        if (unsigned) {
+            cmp = Long.compare(a & MASK, b & MASK);
+        } else {
+            cmp = Integer.compare((int) a, (int) b);
+        }
+        if (cmp < 0) field |= 0x8;
+        if (cmp > 0) field |= 0x4;
+        if (cmp == 0) field |= 0x2;
+        cr = (cr & ~(0xFL << shift)) | (field << shift);
+    }
+
+    private static long mask32(int mb, int me) {
+        long mask = 0;
+        int i = mb;
+        while (true) {
+            mask |= 1L << (31 - i);
+            if (i == me) {
+                break;
+            }
+            i = (i + 1) & 31;
+        }
+        return mask;
+    }
+
+    private static long rotateLeft32(long value, int amount) {
+        int a = amount & 31;
+        if (a == 0) {
+            return value & MASK;
+        }
+        return ((value << a) | (value >>> (32 - a))) & MASK;
+    }
+
+    private boolean branchCondition(int bo, int bi) {
+        boolean ctrOk = true;
+        if ((bo & 0x4) == 0) { // decrement CTR; bit 2 selects zero/nonzero branch
+            ctr = (ctr - 1) & MASK;
+            ctrOk = (bo & 0x2) != 0 ? ctr == 0 : ctr != 0;
+        }
+        boolean crOk = true;
+        if ((bo & 0x10) == 0) {
+            boolean bit = crBit(bi);
+            crOk = (bo & 0x8) != 0 ? bit : !bit;
+        }
+        return ctrOk && crOk;
+    }
+
+    @Override
+    public void step() {
+        long at = pc & MASK;
+        long insn = memory.read32BE(at);
+        pc = (at + 4) & MASK;
+        int op = (int) (insn >>> 26);
+        boolean rc = (insn & 1) != 0;
+        switch (op) {
+            case 7 -> { // mulli
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16);
+                r[rt] = (ra(raField) * imm) & MASK;
+            }
+            case 8 -> { // subfic
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16);
+                long a = ra(raField);
+                r[rt] = (imm - a) & MASK;
+                setCarry(Long.compareUnsigned(imm & MASK, a) >= 0);
+            }
+            case 10 -> { // cmpli
+                int bf = (int) ((insn >>> 23) & 7);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = insn & 0xFFFF;
+                setCrCompare(bf, ra(raField), imm, true);
+            }
+            case 11 -> { // cmpi
+                int bf = (int) ((insn >>> 23) & 7);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16);
+                setCrCompare(bf, ra(raField), imm, false);
+            }
+            case 12, 13 -> { // addic / addic.
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16);
+                long sum = ra(raField) + imm;
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (op == 13) {
+                    setCrField(0, r[rt], 32);
+                }
+            }
+            case 14 -> { // addi / li
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16);
+                r[rt] = (ra(raField) + imm) & MASK;
+            }
+            case 15 -> { // addis / lis
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long imm = sx(insn & 0xFFFF, 16) << 16;
+                r[rt] = (ra(raField) + imm) & MASK;
+            }
+            case 16 -> { // bc
+                int bo = (int) ((insn >>> 21) & 31);
+                int bi = (int) ((insn >>> 16) & 31);
+                long offset = sx(insn & 0xFFFC, 16);
+                boolean absolute = (insn & 2) != 0;
+                if (branchCondition(bo, bi)) {
+                    long base = absolute ? 0 : at;
+                    pc = (base + offset) & MASK;
+                }
+                if ((insn & 1) != 0) {
+                    lr = (at + 4) & MASK;
+                }
+            }
+            case 17 -> { // sc
+                long result = syscalls.dispatch(Arch.PPC32, r[0] & MASK,
+                        r[3], r[4], r[5], r[6], r[7], r[8]);
+                r[3] = result & MASK;
+            }
+            case 18 -> { // b / bl
+                long offset = sx(insn & 0x03FF_FFFC, 26);
+                boolean absolute = (insn & 2) != 0;
+                long base = absolute ? 0 : at;
+                pc = (base + offset) & MASK;
+                if ((insn & 1) != 0) {
+                    lr = (at + 4) & MASK;
+                }
+            }
+            case 19 -> stepXl(insn, at);
+            case 20, 21, 23 -> { // rlwimi / rlwinm / rlwnm
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                int shift;
+                if (op == 23) {
+                    int rb = (int) ((insn >>> 11) & 31);
+                    shift = (int) (r[rb] & 31);
+                } else {
+                    shift = (int) ((insn >>> 11) & 31);
+                }
+                int mb = (int) ((insn >>> 6) & 31);
+                int me = (int) ((insn >>> 1) & 31);
+                long mask = mask32(mb, me);
+                long rotated = rotateLeft32(r[rs], shift);
+                long result;
+                if (op == 20) {
+                    result = (r[raField] & ~mask) | (rotated & mask);
+                } else {
+                    result = rotated & mask;
+                }
+                r[raField] = result & MASK;
+                if (rc) {
+                    setCrField(0, r[raField], 32);
+                }
+            }
+            case 24 -> { // ori
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] | (insn & 0xFFFF)) & MASK;
+            }
+            case 25 -> { // oris
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] | ((insn & 0xFFFF) << 16)) & MASK;
+            }
+            case 26 -> { // xori
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] ^ (insn & 0xFFFF)) & MASK;
+            }
+            case 27 -> { // xoris
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] ^ ((insn & 0xFFFF) << 16)) & MASK;
+            }
+            case 28 -> { // andi.
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] & (insn & 0xFFFF)) & MASK;
+                setCrField(0, r[raField], 32);
+            }
+            case 29 -> { // andis.
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                r[raField] = (r[rs] & ((insn & 0xFFFF) << 16)) & MASK;
+                setCrField(0, r[raField], 32);
+            }
+            case 31 -> stepX(insn, at, rc);
+            case 32 -> { // lwz
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read32BE(address);
+            }
+            case 33 -> { // lwzu
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read32BE(address);
+                if (raField != 0) r[raField] = address;
+            }
+            case 34 -> { // lbz
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read8(address);
+            }
+            case 35 -> { // lbzu
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read8(address);
+                if (raField != 0) r[raField] = address;
+            }
+            case 36 -> { // stw
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write32BE(address, r[rs]);
+            }
+            case 37 -> { // stwu
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write32BE(address, r[rs]);
+                if (raField != 0) r[raField] = address;
+            }
+            case 38 -> { // stb
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write8(address, (int) r[rs]);
+            }
+            case 39 -> { // stbu
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write8(address, (int) r[rs]);
+                if (raField != 0) r[raField] = address;
+            }
+            case 40 -> { // lhz
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read16BE(address);
+            }
+            case 41 -> { // lhzu
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = memory.read16BE(address);
+                if (raField != 0) r[raField] = address;
+            }
+            case 42 -> { // lha
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = sx(memory.read16BE(address), 16) & MASK;
+            }
+            case 43 -> { // lhau
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                r[rt] = sx(memory.read16BE(address), 16) & MASK;
+                if (raField != 0) r[raField] = address;
+            }
+            case 44 -> { // sth
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write16BE(address, (int) r[rs]);
+            }
+            case 45 -> { // sthu
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write16BE(address, (int) r[rs]);
+                if (raField != 0) r[raField] = address;
+            }
+            default -> throw new CpuException(String.format(
+                    "unsupported PowerPC instruction 0x%08x at 0x%x", insn & MASK, at));
+        }
+    }
+
+    private void stepXl(long insn, long at) {
+        int bo = (int) ((insn >>> 21) & 31);
+        int bi = (int) ((insn >>> 16) & 31);
+        int xoField = (int) ((insn >>> 1) & 0x3FF);
+        if (xoField == 16 || xoField == 528) { // bclr / bcctr
+            long target = xoField == 528 ? ctr : lr;
+            if (branchCondition(bo, bi)) {
+                pc = target & MASK;
+            }
+            if ((insn & 1) != 0) {
+                lr = (at + 4) & MASK;
+            }
+            return;
+        }
+        throw new CpuException(String.format(
+                "unsupported PowerPC instruction 0x%08x at 0x%x", insn & MASK, at));
+    }
+
+    private void stepX(long insn, long at, boolean rc) {
+        int rt = (int) ((insn >>> 21) & 31);
+        int raField = (int) ((insn >>> 16) & 31);
+        int rb = (int) ((insn >>> 11) & 31);
+        int xo = (int) ((insn >>> 1) & 0x3FF);
+        switch (xo) {
+            case 0 -> { // cmp
+                int bf = (int) ((insn >>> 23) & 7);
+                setCrCompare(bf, r[raField], r[rb], false);
+            }
+            case 32 -> { // cmpl
+                int bf = (int) ((insn >>> 23) & 7);
+                setCrCompare(bf, r[raField], r[rb], true);
+            }
+            case 8 -> { // subfc
+                long a = ra(raField);
+                long b = r[rb];
+                r[rt] = (b - a) & MASK;
+                setCarry(Long.compareUnsigned(b & MASK, a & MASK) >= 0);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 10 -> { // addc
+                long sum = ra(raField) + r[rb];
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 40 -> { // subf
+                r[rt] = (r[rb] - ra(raField)) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 138 -> { // adde
+                long sum = ra(raField) + r[rb] + (carry() ? 1 : 0);
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 136 -> { // subfe
+                long a = ra(raField);
+                long b = r[rb];
+                long borrow = carry() ? 0 : 1;
+                long diff = b - a - borrow;
+                r[rt] = diff & MASK;
+                setCarry(diff >= 0);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 104 -> { // neg
+                long a = ra(raField);
+                r[rt] = (-a) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 266 -> { // add
+                r[rt] = (ra(raField) + r[rb]) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 28 -> { // and
+                r[raField] = r[rt] & r[rb];
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 60 -> { // andc
+                r[raField] = r[rt] & ~r[rb];
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 124 -> { // nor
+                r[raField] = ~(r[rt] | r[rb]) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 284 -> { // eqv
+                r[raField] = ~(r[rt] ^ r[rb]) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 316 -> { // xor
+                r[raField] = r[rt] ^ r[rb];
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 412 -> { // orc
+                r[raField] = r[rt] | ~r[rb];
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 444 -> { // or
+                r[raField] = r[rt] | r[rb];
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 476 -> { // nand
+                r[raField] = ~(r[rt] & r[rb]) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 24 -> { // slw
+                int count = (int) (r[rb] & 63);
+                r[raField] = count >= 32 ? 0 : (r[rt] << count) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 536 -> { // srw
+                int count = (int) (r[rb] & 63);
+                r[raField] = count >= 32 ? 0 : (r[rt] & MASK) >>> count;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 792 -> { // sraw
+                int count = (int) (r[rb] & 63);
+                int v = (int) r[rt];
+                r[raField] = (count >= 32 ? (v >> 31) : (v >> count)) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 824 -> { // srawi
+                int count = (int) ((insn >>> 11) & 31);
+                int v = (int) r[rt];
+                r[raField] = (v >> count) & MASK;
+                setCarry(count != 0 && v < 0);
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 235 -> { // mullw
+                r[rt] = ((int) ra(raField) * (int) r[rb]) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 75 -> { // mulhw
+                long product = (long) (int) ra(raField) * (int) r[rb];
+                r[rt] = (product >> 32) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 11 -> { // mulhwu
+                r[rt] = unsignedHigh(ra(raField), r[rb]) & MASK;
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 491 -> { // divw
+                int divisor = (int) r[rb];
+                if (divisor == 0) {
+                    r[rt] = 0;
+                } else if ((int) ra(raField) == Integer.MIN_VALUE && divisor == -1) {
+                    r[rt] = (long) Integer.MIN_VALUE & MASK;
+                } else {
+                    r[rt] = ((int) ra(raField) / divisor) & MASK;
+                }
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 459 -> { // divwu
+                long divisor = r[rb] & MASK;
+                r[rt] = divisor == 0 ? 0 : Long.divideUnsigned(ra(raField) & MASK, divisor);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 19 -> { // mfcr
+                r[rt] = cr & MASK;
+            }
+            case 144 -> { // mtcrf
+                int fxm = (int) ((insn >>> 12) & 0xFF);
+                for (int i = 0; i < 8; i++) {
+                    if ((fxm & (0x80 >>> i)) != 0) {
+                        int shift = 28 - 4 * i;
+                        long mask = 0xFL << shift;
+                        cr = (cr & ~mask) | (r[rt] & mask);
+                    }
+                }
+            }
+            case 339 -> { // mfspr
+                int spr = sprs(insn);
+                r[rt] = switch (spr) {
+                    case LR -> lr & MASK;
+                    case CTR -> ctr & MASK;
+                    case 1 -> xer & MASK;
+                    default -> throw new CpuException("unsupported PowerPC SPR " + spr);
+                };
+            }
+            case 467 -> { // mtspr
+                int spr = sprs(insn);
+                switch (spr) {
+                    case LR -> lr = r[rt] & MASK;
+                    case CTR -> ctr = r[rt] & MASK;
+                    case 1 -> xer = r[rt] & MASK;
+                    default -> throw new CpuException("unsupported PowerPC SPR " + spr);
+                }
+            }
+            case 23 -> { // lwzx
+                r[rt] = memory.read32BE((ra(raField) + r[rb]) & MASK);
+            }
+            case 55 -> { // lwzux
+                long address = (ra(raField) + r[rb]) & MASK;
+                r[rt] = memory.read32BE(address);
+                if (raField != 0 && raField != rt) r[raField] = address;
+            }
+            case 87 -> { // lbzx
+                r[rt] = memory.read8((ra(raField) + r[rb]) & MASK);
+            }
+            case 119 -> { // lbzux
+                long address = (ra(raField) + r[rb]) & MASK;
+                r[rt] = memory.read8(address);
+                if (raField != 0 && raField != rt) r[raField] = address;
+            }
+            case 151 -> { // stwx
+                memory.write32BE((ra(raField) + r[rb]) & MASK, r[rt]);
+            }
+            case 183 -> { // stwux
+                long address = (ra(raField) + r[rb]) & MASK;
+                memory.write32BE(address, r[rt]);
+                if (raField != 0) r[raField] = address;
+            }
+            case 215 -> { // stbx
+                memory.write8((ra(raField) + r[rb]) & MASK, (int) r[rt]);
+            }
+            case 247 -> { // stbux
+                long address = (ra(raField) + r[rb]) & MASK;
+                memory.write8(address, (int) r[rt]);
+                if (raField != 0) r[raField] = address;
+            }
+            case 279 -> { // lhzx
+                r[rt] = memory.read16BE((ra(raField) + r[rb]) & MASK);
+            }
+            case 311 -> { // lhzux
+                long address = (ra(raField) + r[rb]) & MASK;
+                r[rt] = memory.read16BE(address);
+                if (raField != 0 && raField != rt) r[raField] = address;
+            }
+            case 343 -> { // lhax
+                r[rt] = sx(memory.read16BE((ra(raField) + r[rb]) & MASK), 16) & MASK;
+            }
+            case 375 -> { // lhaux
+                long address = (ra(raField) + r[rb]) & MASK;
+                r[rt] = sx(memory.read16BE(address), 16) & MASK;
+                if (raField != 0 && raField != rt) r[raField] = address;
+            }
+            case 407 -> { // sthx
+                memory.write16BE((ra(raField) + r[rb]) & MASK, (int) r[rt]);
+            }
+            case 439 -> { // sthux
+                long address = (ra(raField) + r[rb]) & MASK;
+                memory.write16BE(address, (int) r[rt]);
+                if (raField != 0) r[raField] = address;
+            }
+            case 534 -> { // lwbrx
+                long address = (ra(raField) + r[rb]) & MASK;
+                r[rt] = Integer.reverseBytes((int) memory.read32BE(address)) & MASK;
+            }
+            case 790 -> { // lhbrx
+                long address = (ra(raField) + r[rb]) & MASK;
+                int v = memory.read16BE(address);
+                r[rt] = ((v & 0xFF) << 8 | (v >>> 8)) & MASK;
+            }
+            case 662 -> { // stwbrx
+                long address = (ra(raField) + r[rb]) & MASK;
+                memory.write32BE(address, Integer.reverseBytes((int) r[rt]));
+            }
+            case 918 -> { // sthbrx
+                long address = (ra(raField) + r[rb]) & MASK;
+                int v = (int) r[rt];
+                memory.write16BE(address, ((v & 0xFF) << 8) | ((v >>> 8) & 0xFF));
+            }
+            case 598, 150, 854 -> { // sync / isync / eieio
+                // no-op
+            }
+            case 954 -> { // extsb
+                r[raField] = sx(r[rt] & 0xFF, 8) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 922 -> { // extsh
+                r[raField] = sx(r[rt] & 0xFFFF, 16) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            case 26 -> { // cntlzw
+                r[raField] = Integer.numberOfLeadingZeros((int) r[rt]) & MASK;
+                if (rc) setCrField(0, r[raField], 32);
+            }
+            default -> throw new CpuException(String.format(
+                    "unsupported PowerPC instruction 0x%08x at 0x%x", insn & MASK, at));
+        }
+    }
+
+    private static int sprs(long insn) {
+        return (int) ((((insn >>> 11) & 0x1F) << 5) | ((insn >>> 16) & 0x1F));
+    }
+
+    private static long unsignedHigh(long a, long b) {
+        long low = (a & MASK) * (b & MASK);
+        long high = Math.multiplyHigh(a, b);
+        if (a < 0) high += b;
+        if (b < 0) high += a;
+        return high;
+    }
+}

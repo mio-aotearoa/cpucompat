@@ -1,1 +1,311 @@
 # cpucompat
+
+A user-mode instruction-set interpreter for **x86-64**, **x86-32**, **AArch64**,
+**ARMv7**, **RISC-V 64**, **RISC-V 32**, and **PowerPC 32** (big-endian),
+implemented in Java as a GraalVM Truffle language.
+
+It loads static ELF32/ELF64 executables, builds a Linux-style initial stack,
+runs the guest CPU loop, and handles a small set of Linux system calls.
+No native code from the guest is executed on the host.
+
+## Build and run
+
+Requirements: JDK 21 or newer and Maven 3.9 or newer.
+
+```sh
+mvn package
+java -jar target/cpucompat-0.1.0.jar examples/hello-x86_64.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-x86_32.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-aarch64.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-arm.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-riscv64.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-riscv32.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-ppc.elf
+```
+
+Output:
+
+```
+Hello from x86-64
+Hello from x86-32
+Hello from AArch64
+Hello from ARMv7
+Hello from RISC-V 64
+Hello from RISC-V 32
+Hello from PPC
+```
+
+The architecture is selected from the ELF class and `e_machine` field.
+
+```
+usage: cpucompat [options] <elf-file> [guest arguments...]
+
+options:
+  --max-steps N   stop after N guest instructions (0 = unlimited)
+  --trace         write guest system calls to stderr
+  -h, --help      show this help
+```
+
+The same engine is available through the Polyglot API:
+
+```java
+try (Context context = Context.newBuilder("cpucompat")
+        .option("cpucompat.MaxSteps", "10000000")
+        .arguments("cpucompat", "program.elf", "arg1")
+        .build()) {
+    Value exitCode = context.eval(Source.newBuilder("cpucompat", new File("program.elf"))
+            .mimeType("application/x-cpucompat-elf").build());
+    System.out.println(exitCode.asInt());
+}
+```
+
+Truffle language options are `cpucompat.MaxSteps` and `cpucompat.Trace`.
+
+## What runs
+
+The guest must be a static ELF executable for one of the supported
+architectures. Inputs are little-endian except PowerPC 32, which is
+big-endian. The loader rejects dynamic executables (`PT_INTERP` or
+`PT_DYNAMIC`) and non-ELF input. Both `ET_EXEC` and simple `ET_DYN` images are
+accepted. The initial stack uses native word size (8 bytes for 64-bit guests,
+4 bytes for 32-bit guests) and endianness of the guest. It contains `argc`,
+`argv`, a null `envp`, and `AT_PAGESZ`, `AT_ENTRY`, `AT_NULL` entries.
+
+### x86-64
+
+Implemented:
+
+- 64-bit, 32-bit, 16-bit, and 8-bit general-purpose integer operations,
+  including the legacy high-byte registers when no REX prefix is present.
+- REX prefixes, ModRM/SIB addressing, RIP-relative addressing, and 32-bit
+  address-size override.
+- `MOV`, `MOVSXD`, `MOVZX`, `MOVSX`, `LEA`, `XCHG`, `PUSH`, `POP`, `XCHG rAX`.
+- ALU operations `ADD`, `ADC`, `SUB`, `SBB`, `CMP`, `AND`, `OR`, `XOR`, `TEST`,
+  `INC`, `DEC`, `NEG`, `NOT`.
+- Shifts and rotates (`ROL`, `ROR`, `SHL`, `SHR`, `SAR`) by immediate, 1, or
+  `CL`.
+- `MUL`, `IMUL` (one-, two-, and three-operand forms), `DIV`, `IDIV`.
+- `JMP`, `Jcc`, `LOOP`, `CALL`, `RET`, and stack frames with `LEAVE`.
+- `CMOVcc`, `SETcc`, `BSF`, `BSR`, `BSWAP`, `CQO`/`CDQ`/`CWD`, register bit
+  tests (`BT`/`BTS`/`BTR`/`BTC`).
+- `SYSCALL`, and `ENDBR64`/`ENDBR32` and multi-byte `NOP` as no-ops.
+
+Not implemented: x87, SSE/AVX, atomics, string instructions (`MOVS`, `STOS`,
+`CMPS`, etc.), FS/GS segment bases (TLS), and general hardware exceptions.
+An unsupported opcode stops execution with a diagnostic.
+
+### x86-32
+
+The same x86 core runs in 32-bit mode for ELF32 Intel i386 executables. It
+uses 32-bit default operand and address size, the eight general registers,
+32-bit stack pushes/pops, one-byte `INC`/`DEC`, and `INT 0x80` Linux system
+calls. REX prefixes do not apply. The same integer instruction subset as
+x86-64 is available, without 64-bit operands or `SYSCALL`.
+
+Not implemented: 16-bit addressing (`0x67` prefix in 32-bit mode),
+x87/SSE/AVX, atomics, string instructions, TLS, and hardware exceptions.
+
+### AArch64
+
+Implemented:
+
+- Integer add/subtract immediate, shifted register, and extended register forms.
+- Logical immediate and shifted register forms (`AND`, `ORR`, `EOR`, `BICS`,
+  `BIC`, `ORN`, `EON`), including `MOV` bitmask aliases.
+- Move wide (`MOVN`, `MOVZ`, `MOVK`), bitfield (`SBFM`, `BFM`, `UBFM`, and
+  aliases such as `UBFX`, `SBFX`, `LSL`, `LSR`, `ASR`).
+- `MADD`/`MSUB`, `SMULH`/`UMULH`, `SDIV`/`UDIV`, variable shifts.
+- Conditional select (`CSEL`, `CSINC`, `CSINV`, `CSNEG`).
+- Branches (`B`, `BL`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`, `BR`, `BLR`,
+  `RET`) and `ADR`/`ADRP`.
+- Integer loads and stores: unsigned offset, unscaled, pre-index, post-index,
+  register offset, literal, and load/store pair (`LDP`/`STP`).
+- `SVC` with the Linux AArch64 system call convention.
+
+Not implemented: floating point and SIMD (including their load/store forms),
+atomics and exclusive accesses, system registers, exception return, pointer
+authentication, and hardware exceptions.
+
+### ARMv7
+
+A32 (ARM state) integer interpreter for ELF32 ARM executables. Implemented:
+
+- Conditional execution of all instructions (NZCV condition codes).
+- Data processing immediate and register forms (`AND`, `EOR`, `SUB`, `RSB`,
+  `ADD`, `ADC`, `SBC`, `RSC`, `TST`, `TEQ`, `CMP`, `CMN`, `ORR`, `MOV`, `BIC`,
+  `MVN`) with barrel-shifter immediates, shifts, and rotate-with-extend.
+- `MUL`/`MLA`, `UMULL`/`UMLAL`/`SMULL`/`SMLAL`, and `MOVW`/`MOVT`.
+- `B`, `BL`, `BX`, `BLX`, and all conditional branches.
+- Loads and stores: word, byte, halfword, and signed byte/halfword, with
+  immediate or register offset, pre/post indexing, and writeback.
+- `LDM`/`STM` (`PUSH`/`POP`) block transfers, extend instructions
+  (`SXTB`/`SXTH`/`UXTB`/`UXTH`), and `SVC` with the Linux ARM EABI convention.
+
+Not implemented: Thumb/Thumb-2 instructions, floating point and NEON,
+atomics/exclusive accesses, DSP and media instructions, coprocessors, and
+hardware exceptions.
+
+### PowerPC 32
+
+Big-endian 32-bit PowerPC interpreter for ELF32 PowerPC executables.
+Implemented:
+
+- D-form arithmetic and logical immediates, X-form integer arithmetic,
+  multiply/divide, logical, shift, and rotate/mask instructions (`rlwinm`,
+  `rlwimi`, `rlwnm`).
+- `CMP`/`CMPL` and immediate compares, `BC`, `B`, `BL`, `BCLR`, `BCCTR`, and
+  `CTR`-based loops (`bdnz`/`bdz`).
+- Loads and stores: word, byte, halfword, signed halfword, byte-swapped
+  variants, indexed forms, and update forms.
+- Special registers `LR`, `CTR`, `XER`, `MFCR`/`MTCRF`, and `SC` with the
+  Linux PowerPC system call convention.
+
+Not implemented: 64-bit PowerPC, little-endian PowerPC, floating point and
+AltiVec, CR logical instructions, atomics, and privileged state.
+
+### RISC-V 64 and RISC-V 32
+
+Implemented: RV64IM and RV32IM (base integer set plus the M extension). The
+32-bit core uses 32-bit registers, addresses, `LW`/`SW` accesses, and 32-bit
+multiply/divide high-half results; it has no `*W` or doubleword instructions.
+
+- `LUI`, `AUIPC`, `JAL`, `JALR`, all conditional branches.
+- Loads and stores: `LB`, `LH`, `LW`, `LD`, `LBU`, `LHU`, `LWU`, `SB`, `SH`,
+  `SW`, `SD`.
+- Integer register-immediate and register-register operations, including the
+  32-bit `*W` forms and sign extension.
+- `MUL`, `MULH`, `MULHSU`, `MULHU`, `DIV`, `DIVU`, `REM`, `REMU` and their
+  `*W` forms.
+- `FENCE`/`FENCE.I` as no-ops, `ECALL`, `WFI`, `MRET`, and the unprivileged
+  CSR instructions (`CSRRW`/`CSRRS`/`CSRRC` and immediate forms) with a simple
+  CSR file and hardwired zero for `mhartid` and the cycle counters.
+
+Not implemented: compressed 16-bit instructions (RVC), floating point, atomics,
+privileged state, traps/interrupts, debug/trace triggers, and hardware
+exceptions. Compile test programs with RVC disabled, for example
+`-mcpu=baseline_rv64-c` or `-mcpu=baseline_rv32-c` with Zig's clang.
+
+The official `riscv-tests` user-level integer suites (`rv64ui`, `rv64um`,
+`rv32ui`, `rv32um`) are included as prebuilt ELF fixtures and run as JUnit
+dynamic tests.
+
+## System calls
+
+The same operations are exposed under each architecture's Linux system call
+numbers:
+
+| Operation | x86-64 | x86-32 | AArch64 / ARM / RISC-V | PowerPC 32 |
+|---|---:|---:|---:|---:|
+| `read` (stdin only) | 0 | 3 | 63 | 3 |
+| `write` (stdout/stderr) | 1 | 4 | 64 | 4 |
+| `close` | 3 | 6 | 57 | 6 |
+| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) |
+| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 |
+| `brk` | 12 | 45 | 214 | 45 |
+| `exit` | 60 | 1 | 93 | 1 |
+| `exit_group` | 231 | 252 | 94 | 234 |
+
+`read` and `write` map directly to the host `InputStream`/`OutputStream` given
+to the Truffle context. Anonymous `mmap` returns memory from a fixed address
+range (`0x700000000000` for 64-bit, `0x40000000` for 32-bit). File-backed
+`mmap`, `openat`, `fstat`, `ioctl`, signals, threads, `arch_prctl`, and other
+calls return `-ENOSYS` (or are reported as unsupported). x86-32 uses
+`int 0x80`; `sysenter` is not implemented.
+
+## How the GraalVM part works
+
+`CpuLanguage` is a Truffle language registered with the `truffle-dsl-processor`.
+A `Source` (ELF bytes) is parsed into a `RootNode` call target. The root node
+runs `CpuContext.runProgram`, which creates fresh guest memory, loads the ELF,
+sets up the CPU and system call handler, and loops `cpu.step()` until exit or
+the step limit. Each CPU has its own decoder and state class; the shared pieces
+are the sparse page memory, ELF loader, system call layer, and Truffle wrapper.
+
+This build uses Truffle API `25.0.1`. It is a real Truffle language embeddable
+through the Polyglot API, but guest instructions are decoded in a Java loop
+rather than as individually specialized Truffle AST nodes. On a GraalVM JDK the
+host loop can run under the Graal JIT; this repository does not generate native
+images or claim per-instruction partial evaluation.
+
+### Relationship to GraalVM's LLVM runtime (Sulong)
+
+Sulong is the official GraalVM LLVM bitcode runtime. It is not a machine-code
+emulator: its input is LLVM bitcode (optionally embedded in an ELF), not x86-64,
+AArch64, or RISC-V instructions. Its memory/pointer classes are tied to LLVM
+types and its POSIX layer calls host libraries. I reviewed it and reused the
+Truffle language package pattern only; none of its runtime classes are
+dependencies or copied into this project.
+
+## Project layout
+
+```
+src/main/java/com/cpucompat/
+  Main.java                 CLI
+  Arch.java                 supported ELF machines
+  memory/Memory.java        sparse 4 KiB page memory, little-endian access
+  elf/ElfLoader.java        static ELF32/ELF64 loader
+  sys/SyscallHandler.java   Linux user-mode system calls
+  cpu/x86/X86Cpu.java       x86-64 and x86-32 decoder and CPU
+  cpu/aarch64/AArch64Cpu.java
+  cpu/arm/ArmCpu.java       ARMv7 A32 decoder and CPU
+  cpu/riscv/RiscvCpu.java
+  cpu/riscv/Riscv32Cpu.java
+  cpu/ppc/PowerPcCpu.java   big-endian PowerPC 32 decoder and CPU
+  truffle/CpuLanguage.java  Truffle registration, options, parse, root node
+  truffle/CpuContext.java   guest process startup and execution loop
+src/test/java/...           unit tests and end-to-end Truffle tests
+src/test/resources/riscv-tests/  prebuilt official riscv-tests ELF fixtures
+examples/                   source and prebuilt ELF fixtures
+scripts/gen-elf-fixtures.py generator for the tiny hand-assembled fixtures
+scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
+```
+
+## Tests and examples
+
+```sh
+mvn test
+```
+
+The test suite checks:
+
+- the hand-written hello-world ELF fixtures through the full Truffle CLI on all
+  seven architectures,
+- compiled freestanding C programs on all seven architectures (loop, function
+  calls, stack frames, decimal output, `argc`/`argv`, exit status),
+- the official RISC-V ISA tests `rv64ui`, `rv64um`, `rv32ui`, `rv32um` from
+  `riscv-tests` (119 prebuilt ELF fixtures, run as JUnit dynamic tests),
+- direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
+  `push`/`pop`, and the exit system call,
+- step limit, syscall tracing, and usage errors.
+
+Prebuilt fixtures in `examples/`:
+
+- `hello-x86_64.elf` (GNU `gcc -nostdlib -static`),
+- `hello-aarch64.elf`, `hello-riscv64.elf`, `hello-riscv32.elf` (generated by
+  `scripts/gen-elf-fixtures.py`),
+- `hello-x86_32.elf`, `hello-arm.elf`, `hello-ppc.elf` (assembled from
+  `hello-*.s` with Zig's clang),
+- `argdemo-*.elf` compiled from `argdemo-*.c` and `start-*.s` with Zig's clang
+  using `-nostdlib -static -fno-pie -no-pie -fno-stack-protector -O1` and no
+  floating-point/SIMD instructions (plus `-march=i386 -mno-sse -mno-mmx` for
+  x86-32, `-mcpu=baseline_rv64-c`/`baseline_rv32-c` for RISC-V, and
+  `-mcpu=ppc` for PowerPC).
+
+The C fixtures use inline system call assembly, so they need no libc.
+
+## Scope and limitations
+
+- Single-threaded, user-mode only. No kernel, no signals, no threads.
+- Static executables only. Dynamic linking and libc startup are out of scope.
+- Unsupported instructions raise a clear diagnostic with the instruction word
+  and program counter.
+- Each architecture implements a practical integer subset, not the full ISA.
+- 16-bit x86 real mode and RISC-V 128 are **not** implemented in this version:
+  there is no standard Linux ELF ABI or Java-friendly test toolchain for them.
+  PowerPC support is 32-bit big-endian only.
+
+## License
+
+Mozilla Public License 2.0. See `LICENSE`. The prebuilt official RISC-V test
+fixtures in `src/test/resources/riscv-tests/` come from `riscv-tests` and are
+distributed under their BSD 3-Clause license, included in that directory.
