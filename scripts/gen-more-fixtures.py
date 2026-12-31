@@ -151,7 +151,8 @@ def x86_16_hello():
     code += bytes([0xCD, 0x80])          # int 0x80
     msg_addr = load + len(code)
     code[7:9] = struct.pack("<H", msg_addr)
-    header = b"X16\0" + struct.pack("<III", load, load, len(code) + len(msg))
+    entry = load
+    header = b"X16\0" + struct.pack("<III", entry, load, len(code) + len(msg))
     return header + bytes(code) + msg
 
 

@@ -25,6 +25,7 @@ public final class Riscv128Cpu extends AbstractCpu {
     private static final BigInteger MASK64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
 
     private final BigInteger[] x = new BigInteger[32];
+    private final BigInteger[] csr = new BigInteger[4096];
 
     public Riscv128Cpu(Memory memory, SyscallHandler syscalls) {
         super(memory, syscalls);
@@ -38,6 +39,7 @@ public final class Riscv128Cpu extends AbstractCpu {
     @Override
     public void init(long entry, long stackPointer) {
         Arrays.fill(x, BigInteger.ZERO);
+        Arrays.fill(csr, BigInteger.ZERO);
         pc = entry;
         x[2] = BigInteger.valueOf(stackPointer).and(MASK64);
     }
@@ -162,10 +164,10 @@ public final class Riscv128Cpu extends AbstractCpu {
                 switch (funct3) {
                     case 0 -> result = a.add(BigInteger.valueOf(imm));
                     case 1 -> {
-                        if ((insn >>> 26) != 0) {
+                        if ((insn >>> 27) != 0) {
                             throw illegal(insn, at);
                         }
-                        result = a.shiftLeft((int) ((insn >>> 20) & 0x3F));
+                        result = a.shiftLeft((int) ((insn >>> 20) & 0x7F));
                     }
                     case 2 -> result = signed(a).compareTo(BigInteger.valueOf(imm)) < 0
                             ? BigInteger.ONE : BigInteger.ZERO;
@@ -173,11 +175,11 @@ public final class Riscv128Cpu extends AbstractCpu {
                             ? BigInteger.ONE : BigInteger.ZERO;
                     case 4 -> result = a.xor(wrap(BigInteger.valueOf(imm)));
                     case 5 -> {
-                        long funct6 = insn >>> 26;
-                        int shamt = (int) ((insn >>> 20) & 0x3F);
-                        if (funct6 == 0) {
+                        long funct5 = insn >>> 27;
+                        int shamt = (int) ((insn >>> 20) & 0x7F);
+                        if (funct5 == 0) {
                             result = a.shiftRight(shamt);
-                        } else if (funct6 == 0x10) {
+                        } else if (funct5 == 0x08) {
                             result = signed(a).shiftRight(shamt);
                         } else {
                             throw illegal(insn, at);
@@ -242,12 +244,35 @@ public final class Riscv128Cpu extends AbstractCpu {
                     pc = next;
                 } else if (insn == 0x1050_0073L) { // WFI
                     pc = next;
+                } else if (funct3 == 1 || funct3 == 2 || funct3 == 3
+                        || funct3 == 5 || funct3 == 6 || funct3 == 7) {
+                    execCsr(insn, rd, funct3, rs1);
+                    pc = next;
                 } else {
                     throw unsupported(insn, at);
                 }
             }
             default -> throw unsupported(insn, at);
         }
+    }
+
+    private void execCsr(long insn, int rd, int funct3, int rs1) {
+        int csrIndex = (int) ((insn >>> 20) & 0xFFF);
+        BigInteger old = csrIndex == 0xF14 || (csrIndex >= 0xC00 && csrIndex <= 0xC02)
+                ? BigInteger.ZERO : csr[csrIndex];
+        boolean immediate = (funct3 & 4) != 0;
+        int kind = funct3 & 3;
+        BigInteger source = immediate ? BigInteger.valueOf(rs1) : x[rs1];
+        boolean writes = kind == 1 || rs1 != 0;
+        if (writes) {
+            BigInteger value = switch (kind) {
+                case 1 -> source;
+                case 2 -> old.or(source);
+                default -> old.andNot(source);
+            };
+            csr[csrIndex] = wrap(value);
+        }
+        setX(rd, old);
     }
 
     private static BigInteger div(BigInteger a, BigInteger b) {

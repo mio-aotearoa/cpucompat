@@ -163,7 +163,13 @@ public final class CpuContext {
 
     private static void writeWord(Memory memory, long address, long value, int wordSize,
                                   boolean littleEndian) {
-        if (wordSize == 4) {
+        if (wordSize == 2) {
+            if (littleEndian) {
+                memory.write16(address, (int) value);
+            } else {
+                memory.write16BE(address, (int) value);
+            }
+        } else if (wordSize == 4) {
             if (littleEndian) {
                 memory.write32(address, value);
             } else {

@@ -196,7 +196,7 @@ public final class SyscallHandler {
         if (arch == Arch.XTENSA) {
             // Linux Xtensa uses asm-generic numbers for these calls.
             return switch ((int) number) {
-                case 55 -> OP_CLOSE;
+                case 57 -> OP_CLOSE;
                 case 63 -> OP_READ;
                 case 64 -> OP_WRITE;
                 case 93 -> OP_EXIT;

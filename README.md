@@ -126,7 +126,7 @@ except big-endian PowerPC 32 and PowerPC 64 (`hello-ppc64.elf` is big-endian,
 (`PT_INTERP` or `PT_DYNAMIC`) and non-ELF input, except the `X16\0` raw image
 described below. Both `ET_EXEC` and simple `ET_DYN` images are
 accepted. The initial stack uses native word size (8 bytes for 64-bit guests,
-4 bytes for 32-bit guests) and endianness of the guest. It contains `argc`,
+4 bytes for 32-bit guests, 2 bytes for x86-16) and endianness of the guest. It contains `argc`,
 `argv`, `envp` (empty by default, or filled by `-E`), and `AT_PAGESZ`,
 `AT_ENTRY`, `AT_NULL` entries.
 
@@ -241,9 +241,8 @@ ELF64 with `e_machine=243` and bit `0x80` set in `e_flags` selects the
 128-bit core. There is no standard Linux user-mode ELF machine or ABI number
 for RV128 yet, so both values are this project's convention. Registers are
 128-bit `BigInteger` values; implemented: RV128I base integer instructions
-(arithmetic and logical operations, shifts up to 127 bits, loads/stores up to
-128 bits via register pairs, branches, `JAL`/`JALR`, `AUIPC`/`LUI`, `ECALL`,
-`WFI`, and CSR forms). System calls use the RISC-V Linux numbering with `a7`
+(arithmetic and logical operations, shifts up to 127 bits, 64-bit loads and
+stores, branches, `JAL`/`JALR`, `AUIPC`/`LUI`, `ECALL`, `WFI`, and CSR forms). System calls use the RISC-V Linux numbering with `a7`
 and arguments `a0`-`a5`.
 
 Not implemented: M/A/F/D/C extensions, standard toolchain support, and
@@ -257,13 +256,13 @@ ELF ABI. The format is a 16-byte header followed by raw machine code:
 | Offset | Size | Field |
 |---|---:|---|
 | 0 | 4 | magic `X16\0` |
-| 4 | 4 | load address (little-endian `u32`) |
-| 8 | 4 | entry address (little-endian `u32`) |
+| 4 | 4 | entry address (little-endian `u32`) |
+| 8 | 4 | load address (little-endian `u32`) |
 | 12 | 4 | image size in bytes (little-endian `u32`) |
 
 The image is loaded into a flat 64 KiB address space; the stack starts at
 `0xFFF0`, and `INT 0x80` makes Linux system calls using the x86-32 numbering
-(`eax` = number, `ebx`/`ecx`/`edx` = arguments). Implemented: 16-bit and 8-bit
+(`ax` = number, `bx`/`cx`/`dx` = arguments). Implemented: 16-bit and 8-bit
 integer ALU operations, `MOV`/`XCHG`/`LEA`/`PUSH`/`POP`, `INC`/`DEC`/`NEG`/`NOT`,
 `MUL`/`IMUL`/`DIV`/`IDIV`, shifts, `JMP`/`Jcc`/`CALL`/`RET`, and `INT 0x80`.
 
