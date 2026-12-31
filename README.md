@@ -61,6 +61,24 @@ try (Context context = Context.newBuilder("cpucompat")
 
 Truffle language options are `cpucompat.MaxSteps` and `cpucompat.Trace`.
 
+## Pinned third-party test sources
+
+The Nix flake pins the RISC-V test repositories by commit revision:
+`riscv-tests` at `7cd98fb4c6c96ef2b9c98f232a3538d444eb089e` and
+`riscv-test-env` at `a1c373ec89a3500630bafabf406108a8fc568bcc`. The exact
+resolved revisions and hashes are recorded in `flake.lock`.
+
+```sh
+nix build .#riscvTestsSrc .#riscvTestEnvSrc
+nix flake update riscv-tests riscv-test-env
+nix flake update nixpkgs
+```
+
+`scripts/build-riscv-tests.sh` uses these pinned Nix sources when Nix is
+available. `flake.lock` must be committed so every checkout uses the same
+revisions. To override a source tree without Nix, set `RISCV_TESTS_SRC` and
+`RISCV_TEST_ENV_SRC` to local checkouts.
+
 ## What runs
 
 The guest must be a static ELF executable for one of the supported
@@ -258,6 +276,7 @@ src/test/resources/riscv-tests/  prebuilt official riscv-tests ELF fixtures
 examples/                   source and prebuilt ELF fixtures
 scripts/gen-elf-fixtures.py generator for the tiny hand-assembled fixtures
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
+flake.nix, flake.lock      pinned Nixpkgs and third-party test source inputs
 ```
 
 ## Tests and examples

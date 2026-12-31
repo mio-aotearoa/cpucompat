@@ -1,0 +1,60 @@
+{
+  "nodes": {
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798613536,
+        "narHash": "sha256-wgwDaOoK6o5SgQVK8Iha6xCdSewllUOOmAVSelLAOT8=",
+        "rev": "c844c734907996d0ba3628f9b4815934b41e6248",
+        "type": "tarball",
+        "url": "https://releases.nixos.org/nixpkgs/nixpkgs-27.05pre1155442.c844c7349079/nixexprs.tar.zst"
+      },
+      "original": {
+        "type": "tarball",
+        "url": "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.zst"
+      }
+    },
+    "riscv-test-env": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1767919192,
+        "narHash": "sha256-uSID4+mE44N+oOnTUuhD43rKZsPwsRzR8gjiSVKYV0c=",
+        "owner": "riscv",
+        "repo": "riscv-test-env",
+        "rev": "a1c373ec89a3500630bafabf406108a8fc568bcc",
+        "type": "github"
+      },
+      "original": {
+        "owner": "riscv",
+        "repo": "riscv-test-env",
+        "rev": "a1c373ec89a3500630bafabf406108a8fc568bcc",
+        "type": "github"
+      }
+    },
+    "riscv-tests": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798591597,
+        "narHash": "sha256-pReKb8kZsQQ+izwWdRVUgA+Ymc2pHIhdkwTo+oZrSvg=",
+        "owner": "riscv-software-src",
+        "repo": "riscv-tests",
+        "rev": "7cd98fb4c6c96ef2b9c98f232a3538d444eb089e",
+        "type": "github"
+      },
+      "original": {
+        "owner": "riscv-software-src",
+        "repo": "riscv-tests",
+        "rev": "7cd98fb4c6c96ef2b9c98f232a3538d444eb089e",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "nixpkgs": "nixpkgs",
+        "riscv-test-env": "riscv-test-env",
+        "riscv-tests": "riscv-tests"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
