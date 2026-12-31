@@ -11,7 +11,16 @@ public enum Arch {
     ARM32("ARMv7", 40, 32, true),
     RISCV64("RISC-V 64", 243, 64, true),
     RISCV32("RISC-V 32", 243, 32, true),
-    PPC32("PowerPC", 20, 32, false);
+    RISCV128("RISC-V 128", 243, 128, true),
+    PPC32("PowerPC", 20, 32, false),
+    PPC64_BE("PowerPC 64", 21, 64, false),
+    PPC64_LE("PowerPC 64 LE", 21, 64, true),
+    XTENSA("Xtensa", 94, 32, true),
+    PI32V2("pi32v2", 241, 32, true),
+    X86_16("x86-16", 0, 16, true);
+
+    /** Custom ELF64 e_flags bit that selects RISC-V 128 (no official ELF class exists). */
+    public static final int RISCV128_ELF_FLAG = 0x80;
 
     private final String displayName;
     private final int elfMachine;

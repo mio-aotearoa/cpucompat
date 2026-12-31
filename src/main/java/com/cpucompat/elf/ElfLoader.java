@@ -57,7 +57,15 @@ public final class ElfLoader {
                 .order(littleEndian ? ByteOrder.LITTLE_ENDIAN : ByteOrder.BIG_ENDIAN);
         int type = Short.toUnsignedInt(buf.getShort(16));
         int machine = Short.toUnsignedInt(buf.getShort(18));
+        int elfFlags = buf.getInt(48);
         Arch arch = Arch.fromElf(machine, 64);
+        // RISC-V 128 has no official ELF class. Use ELF64 with a marker flag.
+        if (arch == Arch.RISCV64 && (elfFlags & Arch.RISCV128_ELF_FLAG) != 0) {
+            arch = Arch.RISCV128;
+        }
+        if (arch == Arch.PPC64_BE && littleEndian) {
+            arch = Arch.PPC64_LE;
+        }
         if (arch == null) {
             throw new ElfException("unsupported ELF64 machine " + machine);
         }

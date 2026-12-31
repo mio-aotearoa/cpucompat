@@ -23,8 +23,9 @@ public final class Main {
     private static final String USAGE = """
             usage: cpucompat [options] <elf-file> [guest arguments...]
 
-            Runs a static ELF executable for x86-64, x86-32, AArch64, ARMv7,
-            RISC-V 64, RISC-V 32 or PowerPC 32.
+            Runs a static ELF executable for x86-64, x86-32, x86-16, AArch64, ARMv7,
+            RISC-V 64, RISC-V 32, RISC-V 128, PowerPC 32, PowerPC 64, Xtensa
+            or pi32v2.
             QEMU user-mode options are accepted for compatibility.
 
             options:

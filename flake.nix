@@ -13,6 +13,11 @@
       url = "github:riscv/riscv-test-env/a1c373ec89a3500630bafabf406108a8fc568bcc";
       flake = false;
     };
+
+    pi32v2-isa = {
+      url = "github:tidelands/pi32v2-isa/afcf24b4e16b646df32c6c36028f14056d91d513";
+      flake = false;
+    };
   };
 
   outputs =
@@ -21,6 +26,7 @@
       nixpkgs,
       riscv-tests,
       riscv-test-env,
+      pi32v2-isa,
     }:
     let
       systems = [
@@ -48,7 +54,7 @@
             install -Dm644 target/${pname}-${version}.jar $out/share/java/cpucompat.jar
             makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat \
               --add-flags "-jar $out/share/java/cpucompat.jar"
-            for arch in x86_64 i386 aarch64 arm riscv64 riscv32 ppc; do
+            for arch in x86_64 i386 aarch64 arm riscv64 riscv128 riscv32 ppc ppc64 ppc64le xtensa pi32v2 x86_16; do
               makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat-qemu-$arch \
                 --add-flags "-jar $out/share/java/cpucompat.jar"
             done
@@ -70,6 +76,11 @@
         riscvTestEnvSrc = pkgs.runCommand "riscv-test-env-src" { } ''
           mkdir -p $out
           cp -a ${riscv-test-env}/. $out/
+        '';
+
+        pi32v2IsaSrc = pkgs.runCommand "pi32v2-isa-src" { } ''
+          mkdir -p $out
+          cp -a ${pi32v2-isa}/. $out/
         '';
       });
 

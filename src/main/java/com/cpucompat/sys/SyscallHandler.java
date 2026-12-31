@@ -68,6 +68,9 @@ public final class SyscallHandler {
     }
 
     public static long stackTop(int addressBits) {
+        if (addressBits == 16) {
+            return 0xFFF0L;
+        }
         return addressBits == 32 ? STACK_TOP_32 : STACK_TOP;
     }
 
@@ -138,7 +141,7 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
-        if (arch == Arch.X86_32) {
+        if (arch == Arch.X86_32 || arch == Arch.X86_16) {
             return switch ((int) number) {
                 case 1 -> OP_EXIT;
                 case 3 -> OP_READ;
@@ -164,7 +167,7 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
-        if (arch == Arch.PPC32) {
+        if (arch == Arch.PPC32 || arch == Arch.PPC64_BE || arch == Arch.PPC64_LE) {
             return switch ((int) number) {
                 case 1 -> OP_EXIT;
                 case 3 -> OP_READ;
@@ -174,6 +177,33 @@ public final class SyscallHandler {
                 case 91 -> OP_MUNMAP;
                 case 192 -> OP_MMAP;
                 case 234 -> OP_EXIT_GROUP;
+                default -> OP_UNKNOWN;
+            };
+        }
+        if (arch == Arch.PI32V2) {
+            return switch ((int) number) {
+                case 1 -> OP_EXIT;
+                case 3 -> OP_READ;
+                case 4 -> OP_WRITE;
+                case 6 -> OP_CLOSE;
+                case 45 -> OP_BRK;
+                case 91 -> OP_MUNMAP;
+                case 192 -> OP_MMAP;
+                case 248 -> OP_EXIT_GROUP;
+                default -> OP_UNKNOWN;
+            };
+        }
+        if (arch == Arch.XTENSA) {
+            // Linux Xtensa uses asm-generic numbers for these calls.
+            return switch ((int) number) {
+                case 55 -> OP_CLOSE;
+                case 63 -> OP_READ;
+                case 64 -> OP_WRITE;
+                case 93 -> OP_EXIT;
+                case 94 -> OP_EXIT_GROUP;
+                case 214 -> OP_BRK;
+                case 215 -> OP_MUNMAP;
+                case 222 -> OP_MMAP;
                 default -> OP_UNKNOWN;
             };
         }

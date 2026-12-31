@@ -33,7 +33,13 @@ class CliIntegrationTest {
                 {"examples/hello-arm.elf", "Hello from ARMv7\n"},
                 {"examples/hello-riscv64.elf", "Hello from RISC-V 64\n"},
                 {"examples/hello-riscv32.elf", "Hello from RISC-V 32\n"},
-                {"examples/hello-ppc.elf", "Hello from PPC\n"}
+                {"examples/hello-ppc.elf", "Hello from PPC\n"},
+                {"examples/hello-ppc64.elf", "Hello from PowerPC 64\n"},
+                {"examples/hello-ppc64le.elf", "Hello from PowerPC 64 LE\n"},
+                {"examples/hello-riscv128.elf", "Hello from RISC-V 128\n"},
+                {"examples/hello-xtensa.elf", "Hello from Xtensa\n"},
+                {"examples/hello-pi32v2.elf", "Hello from pi32v2\n"},
+                {"examples/hello-x86_16.bin", "Hello from x86-16\n"}
         };
         for (int i = 0; i < cases.length; i++) {
             Result result = run(cases[i][0]);

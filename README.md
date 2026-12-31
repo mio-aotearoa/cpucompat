@@ -1,8 +1,9 @@
 # cpucompat
 
-A user-mode instruction-set interpreter for **x86-64**, **x86-32**, **AArch64**,
-**ARMv7**, **RISC-V 64**, **RISC-V 32**, and **PowerPC 32** (big-endian),
-implemented in Java as a GraalVM Truffle language.
+A user-mode instruction-set interpreter for **x86-64**, **x86-32**, **x86-16**,
+**AArch64**, **ARMv7**, **RISC-V 64**, **RISC-V 128**, **RISC-V 32**,
+**PowerPC 32**, **PowerPC 64** (big- and little-endian), **JieLi pi32v2**, and
+**Xtensa LX6/LX7**, implemented in Java as a GraalVM Truffle language.
 
 It loads static ELF32/ELF64 executables, builds a Linux-style initial stack,
 runs the guest CPU loop, and handles a small set of Linux system calls.
@@ -24,6 +25,12 @@ java -jar target/cpucompat-0.1.0.jar examples/hello-arm.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-riscv64.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-riscv32.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-ppc.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-ppc64.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-ppc64le.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-riscv128.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-xtensa.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-pi32v2.elf
+java -jar target/cpucompat-0.1.0.jar examples/hello-x86_16.bin
 ```
 
 Output:
@@ -36,9 +43,17 @@ Hello from ARMv7
 Hello from RISC-V 64
 Hello from RISC-V 32
 Hello from PPC
+Hello from PowerPC 64
+Hello from PowerPC 64 LE
+Hello from RISC-V 128
+Hello from Xtensa
+Hello from pi32v2
+Hello from x86-16
 ```
 
-The architecture is selected from the ELF class and `e_machine` field.
+The architecture is selected from the ELF class and `e_machine` field, with
+two extensions described below: RISC-V 128 uses `e_flags`, and 16-bit x86 uses
+a raw `X16\0` image instead of ELF.
 
 ```
 usage: cpucompat [options] <elf-file> [guest arguments...]
@@ -68,28 +83,35 @@ The CLI also accepts QEMU user-mode options: `-strace`, `-L PATH`, `-E VAR=VALUE
 `-U VAR`, `-0 ARGV0`, `-cpu MODEL`, `-singlestep`, `-one-insn-per-tb`, and
 `-version`. The Nix package installs wrapper names `cpucompat-qemu-x86_64`,
 `cpucompat-qemu-i386`, `cpucompat-qemu-aarch64`, `cpucompat-qemu-arm`,
-`cpucompat-qemu-riscv64`, `cpucompat-qemu-riscv32`, and `cpucompat-qemu-ppc`.
+`cpucompat-qemu-riscv64`, `cpucompat-qemu-riscv128`, `cpucompat-qemu-riscv32`,
+`cpucompat-qemu-ppc`, `cpucompat-qemu-ppc64`, `cpucompat-qemu-ppc64le`,
+`cpucompat-qemu-xtensa`, `cpucompat-qemu-pi32v2`, and `cpucompat-qemu-x86_16`.
 Guest arguments and environment entries from `-E` are passed on the initial stack.
 `-L`, `-cpu`, `-d`, `-D`, `-B`, `-R`, `-p`, `-g`, `-G`, and single-step options
 are accepted for compatibility where the interpreter can ignore them.
 
 ## Pinned third-party test sources
 
-The Nix flake pins the RISC-V test repositories by commit revision:
-`riscv-tests` at `7cd98fb4c6c96ef2b9c98f232a3538d444eb089e` and
-`riscv-test-env` at `a1c373ec89a3500630bafabf406108a8fc568bcc`. The exact
-resolved revisions and hashes are recorded in `flake.lock`.
+The Nix flake pins third-party repositories by commit revision:
+`riscv-tests` at `7cd98fb4c6c96ef2b9c98f232a3538d444eb089e`,
+`riscv-test-env` at `a1c373ec89a3500630bafabf406108a8fc568bcc`, and
+`pi32v2-isa` (the JieLi pi32v2 reference table, assembler, and linker) at
+`afcf24b4e16b646df32c6c36028f14056d91d513`. The exact resolved revisions and
+hashes are recorded in `flake.lock`.
 
 ```sh
-nix build .#riscvTestsSrc .#riscvTestEnvSrc
-nix flake update riscv-tests riscv-test-env
+nix build .#riscvTestsSrc .#riscvTestEnvSrc .#pi32v2IsaSrc
+nix flake update riscv-tests riscv-test-env pi32v2-isa
 nix flake update nixpkgs
 ```
 
 `scripts/build-riscv-tests.sh` uses these pinned Nix sources when Nix is
 available. `flake.lock` must be committed so every checkout uses the same
 revisions. To override a source tree without Nix, set `RISCV_TESTS_SRC` and
-`RISCV_TEST_ENV_SRC` to local checkouts.
+`RISCV_TEST_ENV_SRC` to local checkouts. `scripts/gen-pi32v2-fixture.sh`
+rebuilds `examples/hello-pi32v2.elf` from `examples/hello-pi32v2.s` with the
+pinned pi32v2 assembler and linker; set `PI32V2_ISA_SRC` to a local checkout
+to skip Nix.
 
 No public official ARM A32 instruction suite comparable to `riscv-tests` was
 found. `ArmCpuTest` contains checked A32 vectors, and the benchmark script below
@@ -98,9 +120,11 @@ also exercises the ARM core.
 ## What runs
 
 The guest must be a static ELF executable for one of the supported
-architectures. Inputs are little-endian except PowerPC 32, which is
-big-endian. The loader rejects dynamic executables (`PT_INTERP` or
-`PT_DYNAMIC`) and non-ELF input. Both `ET_EXEC` and simple `ET_DYN` images are
+architectures (or an `X16\0` raw image for x86-16). Inputs are little-endian
+except big-endian PowerPC 32 and PowerPC 64 (`hello-ppc64.elf` is big-endian,
+`hello-ppc64le.elf` is little-endian). The loader rejects dynamic executables
+(`PT_INTERP` or `PT_DYNAMIC`) and non-ELF input, except the `X16\0` raw image
+described below. Both `ET_EXEC` and simple `ET_DYN` images are
 accepted. The initial stack uses native word size (8 bytes for 64-bit guests,
 4 bytes for 32-bit guests) and endianness of the guest. It contains `argc`,
 `argv`, `envp` (empty by default, or filled by `-E`), and `AT_PAGESZ`,
@@ -195,8 +219,94 @@ Implemented:
 - Special registers `LR`, `CTR`, `XER`, `MFCR`/`MTCRF`, and `SC` with the
   Linux PowerPC system call convention.
 
-Not implemented: 64-bit PowerPC, little-endian PowerPC, floating point and
-AltiVec, CR logical instructions, atomics, and privileged state.
+Not implemented in the 32-bit core: 64-bit and little-endian PowerPC (see
+PowerPC 64 below), floating point and AltiVec, CR logical instructions,
+atomics, and privileged state.
+
+### PowerPC 64
+
+ELF64 PowerPC (`e_machine=21`) in both big-endian and little-endian byte
+order. Implemented: D-form arithmetic/logical immediates (`addi`, `addis`,
+`ori`, `oris`, `andi.`), 64-bit X-form integer arithmetic including
+`mulld`/`divd`, `std`/`ld` and word/byte/halfword loads and stores with
+64-bit update forms, `CMP`/`CMPL` and `CMPD`/`CMPLD`, `B`/`BC`/`BCLR`/`BCCTR`,
+`MFCR`/`MTCRF`, and `SC` with the PowerPC 64 Linux system call convention.
+
+Not implemented: floating point and vector/VSX, CR logical instructions,
+atomics, hardware page table/privileged instructions, and full ISA coverage.
+
+### RISC-V 128
+
+ELF64 with `e_machine=243` and bit `0x80` set in `e_flags` selects the
+128-bit core. There is no standard Linux user-mode ELF machine or ABI number
+for RV128 yet, so both values are this project's convention. Registers are
+128-bit `BigInteger` values; implemented: RV128I base integer instructions
+(arithmetic and logical operations, shifts up to 127 bits, loads/stores up to
+128 bits via register pairs, branches, `JAL`/`JALR`, `AUIPC`/`LUI`, `ECALL`,
+`WFI`, and CSR forms). System calls use the RISC-V Linux numbering with `a7`
+and arguments `a0`-`a5`.
+
+Not implemented: M/A/F/D/C extensions, standard toolchain support, and
+privileged state.
+
+### 16-bit x86
+
+16-bit x86 runs from a nonstandard flat image, because Linux has no 16-bit
+ELF ABI. The format is a 16-byte header followed by raw machine code:
+
+| Offset | Size | Field |
+|---|---:|---|
+| 0 | 4 | magic `X16\0` |
+| 4 | 4 | load address (little-endian `u32`) |
+| 8 | 4 | entry address (little-endian `u32`) |
+| 12 | 4 | image size in bytes (little-endian `u32`) |
+
+The image is loaded into a flat 64 KiB address space; the stack starts at
+`0xFFF0`, and `INT 0x80` makes Linux system calls using the x86-32 numbering
+(`eax` = number, `ebx`/`ecx`/`edx` = arguments). Implemented: 16-bit and 8-bit
+integer ALU operations, `MOV`/`XCHG`/`LEA`/`PUSH`/`POP`, `INC`/`DEC`/`NEG`/`NOT`,
+`MUL`/`IMUL`/`DIV`/`IDIV`, shifts, `JMP`/`Jcc`/`CALL`/`RET`, and `INT 0x80`.
+
+Not implemented: real-mode segmentation/boot sector, 32-bit operand prefixes,
+interrupt controller, BIOS calls, and x87.
+
+### JieLi pi32v2
+
+Tru32 pi32v2 interpreter following the reference in `tidelands/pi32v2-isa`.
+The core has 16-bit instructions, 32-bit and 48-bit forms, 32-bit registers
+with `r0` as a general register, and special registers `sp`, `rets`, and `psr`.
+Implemented subset: `li.u8`, `li.neg5`, `li.u32`, `li.s16`, `li.modimm`,
+`li.zero_pair`, `li.zero_hi`, `mov.rr`, `mov.r_sr`/`mov.sr_r`, `add.rr`,
+`add.rrr`, `sub.rrr`, `mul.rr`, `and.rr`, `or.rr`, `xor.rr`, `lsl`/`lsr`/`asr`
+register and immediate forms, `add.rri`, `add.sp_i`, `add.r_sp_i`,
+`ld`/`st` word/byte/halfword and stack forms, `beqz`/`bnez`, register and flag
+conditional branches, `goto`/`call` short and long forms, `goto r`/`call r`,
+`push.rl`/`pop.rl`, `push`/`pop` return state, `syscall`, and `rts`.
+
+System calls use the ARM EABI (Linux) numbering with the number and result in
+`r0` and arguments in `r1`, `r2`, `r3`. No standard Linux user-mode ABI exists
+for pi32v2; this convention is defined here.
+
+Not implemented: the complete vendor instruction table, DSP/media extensions,
+and a Linux kernel ABI. Unsupported instructions stop with a diagnostic.
+
+### Xtensa LX6 and LX7
+
+24-bit non-windowed Xtensa integer subset for ESP32 (LX6) and ESP32-S2/S3 (LX7)
+ELF32 images (`e_machine=94`). Implemented: `L32R`, `MOVI`, `ADDI`/`ADDMI`,
+`L8UI`/`L16SI`/`L16UI`/`L32I`/`S8I`/`S16I`/`S32I`, `ADD`/`SUB`/`AND`/`OR`/`XOR`,
+logical and arithmetic shifts, `NEG`/`ABS`, `BEQZ`/`BNEZ`/`BLTZ`/`BGEZ`,
+`BRI8` and `BRI12` integer branches, `BEQ`/`BNE`/`BLT`/`BGE`/`BLTU`/`BGEU` and
+bit branches, `CALL0`, `J`, `JX`, `CALLX0`, `RET`, `SYSCALL`, `RSR`/`WSR`,
+and `NOP`.
+
+System calls use number `a2`, arguments `a6`, `a3`, `a4`, `a5`, `a7`, `a8`, and
+result `a2` (the ESP-IDF/Xtensa convention), with the asm-generic Linux
+numbers.
+
+Not implemented: 16-bit narrow instructions, windowed register calls
+(`CALL4`/`CALL8`/`CALL12`, `ENTRY`, `RETW`), floating point and SIMD, MAC16,
+and cache/MMU control.
 
 ### RISC-V 64 and RISC-V 32
 
@@ -252,19 +362,21 @@ Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 The same operations are exposed under each architecture's Linux system call
 numbers:
 
-| Operation | x86-64 | x86-32 | AArch64 | ARM | RISC-V | PowerPC 32 |
-|---|---:|---:|---:|---:|---:|---:|
-| `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 |
-| `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 |
-| `close` | 3 | 6 | 57 | 6 | 57 | 6 |
-| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) |
-| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 |
-| `brk` | 12 | 45 | 214 | 45 | 214 | 45 |
-| `exit` | 60 | 1 | 93 | 1 | 93 | 1 |
-| `exit_group` | 231 | 252 | 94 | 248 | 94 | 234 |
+| Operation | x86-64 | x86-32/16 | AArch64 | ARM/pi32v2 | RISC-V 32/64/128 | PowerPC 32/64 | Xtensa |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 | 63 |
+| `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 | 64 |
+| `close` | 3 | 6 | 57 | 6 | 57 | 6 | 57 |
+| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 |
+| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 | 215 |
+| `brk` | 12 | 45 | 214 | 45 | 214 | 45 | 214 |
+| `exit` | 60 | 1 | 93 | 1 | 93 | 1/0 | 93 |
+| `exit_group` | 231 | 252 | 94 | 248 | 94 | 234/234 | 94 |
 
-ARM uses the Linux EABI numbers (`write=4`, `exit=1`); AArch64 and RISC-V use
-asm-generic numbers. `read` and `write` map directly to the host
+ARM and pi32v2 use the Linux EABI numbers (`write=4`, `exit=1`); PowerPC 64
+uses `exit=0` (and `exit_group=234`) as in the Linux PowerPC64 ABI; AArch64,
+RISC-V, and Xtensa use asm-generic numbers. x86-16 uses the x86-32 `INT 0x80`
+numbering. `read` and `write` map directly to the host
 `InputStream`/`OutputStream` given to the Truffle context. Anonymous `mmap`
 returns memory from a fixed address range (`0x700000000000` for 64-bit,
 `0x40000000` for 32-bit). File-backed
@@ -311,12 +423,20 @@ src/main/java/com/cpucompat/
   cpu/riscv/RiscvCpu.java
   cpu/riscv/Riscv32Cpu.java
   cpu/ppc/PowerPcCpu.java   big-endian PowerPC 32 decoder and CPU
+  cpu/ppc/PowerPc64Cpu.java PowerPC 64 big- and little-endian CPU
+  cpu/riscv/Riscv128Cpu.java 128-bit RISC-V CPU
+  cpu/xtensa/XtensaCpu.java  Xtensa LX6/LX7 24-bit subset
+  cpu/pi32v2/Pi32V2Cpu.java  JieLi pi32v2 CPU
+  cpu/x86/X86_16Cpu.java     16-bit x86 CPU
+  elf/RawImageLoader.java    x86-16 X16 raw image loader
   truffle/CpuLanguage.java  Truffle registration, options, parse, root node
   truffle/CpuContext.java   guest process startup and execution loop
 src/test/java/...           unit tests and end-to-end Truffle tests
 src/test/resources/riscv-tests/  prebuilt official riscv-tests ELF fixtures
 examples/                   source and prebuilt ELF fixtures
-scripts/gen-elf-fixtures.py generator for the tiny hand-assembled fixtures
+scripts/gen-elf-fixtures.py generator for the original hand-assembled fixtures
+scripts/gen-more-fixtures.py generator for newer architecture fixtures
+scripts/gen-pi32v2-fixture.sh rebuilds hello-pi32v2.elf using pi32v2-isa
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
 scripts/benchmark.sh       builds and compares the integer benchmark
 benchmarks/bench.c         freestanding sieve, matrix and CRC32 benchmark
@@ -331,14 +451,16 @@ mvn test
 
 The test suite checks:
 
-- the hand-written hello-world ELF fixtures through the full Truffle CLI on all
-  seven architectures,
+- the hand-written hello-world fixtures through the full Truffle CLI on all
+  thirteen architectures,
 - compiled freestanding C programs on all seven architectures (loop, function
   calls, stack frames, decimal output, `argc`/`argv`, exit status),
 - the official RISC-V ISA tests `rv64ui`, `rv64um`, `rv32ui`, `rv32um` from
   `riscv-tests` (119 prebuilt ELF fixtures, run as JUnit dynamic tests),
 - direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
-  `push`/`pop`, and the exit system call,
+  `push`/`pop`, 128-bit RISC-V wraparound, PowerPC 64 in both byte orders,
+  pi32v2 arithmetic/stack/branches, Xtensa and x86-16 arithmetic, and the exit
+  system call,
 - step limit, syscall tracing, and usage errors.
 
 Prebuilt fixtures in `examples/`:
@@ -348,6 +470,11 @@ Prebuilt fixtures in `examples/`:
   `scripts/gen-elf-fixtures.py`),
 - `hello-x86_32.elf`, `hello-arm.elf`, `hello-ppc.elf` (assembled from
   `hello-*.s` with Zig's clang),
+- `hello-ppc64.elf`, `hello-ppc64le.elf`, `hello-riscv128.elf`,
+  `hello-xtensa.elf`, `hello-x86_16.bin` (generated by
+  `scripts/gen-more-fixtures.py`),
+- `hello-pi32v2.elf` (assembled and linked from `hello-pi32v2.s` by the pinned
+  `pi32v2-isa` tools via `scripts/gen-pi32v2-fixture.sh`),
 - `argdemo-*.elf` compiled from `argdemo-*.c` and `start-*.s` with Zig's clang
   using `-nostdlib -static -fno-pie -no-pie -fno-stack-protector -O1` and no
   floating-point/SIMD instructions (plus `-march=i386 -mno-sse -mno-mmx` for
@@ -363,9 +490,12 @@ The C fixtures use inline system call assembly, so they need no libc.
 - Unsupported instructions raise a clear diagnostic with the instruction word
   and program counter.
 - Each architecture implements a practical integer subset, not the full ISA.
-- 16-bit x86 real mode and RISC-V 128 are **not** implemented in this version:
-  there is no standard Linux ELF ABI or Java-friendly test toolchain for them.
-  PowerPC support is 32-bit big-endian only.
+- RISC-V 128 and x86-16 use the project-defined formats above because no
+  standard Linux user-mode ABI exists for them; JieLi pi32v2 uses the project's
+  ARM EABI system call convention.
+- PowerPC 32 is big-endian only; PowerPC 64 supports both byte orders.
+- Xtensa support is 24-bit non-windowed only; 16-bit narrow and windowed call
+  instructions are not implemented.
 
 ## License
 

@@ -13,6 +13,23 @@
         "url": "https://nixos.org/channels/nixpkgs-unstable/nixexprs.tar.zst"
       }
     },
+    "pi32v2-isa": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1798492428,
+        "narHash": "sha256-PGuktZtA6Y/xSMzb3r6aopzcBuxVkhl53Geo8Qo2NN8=",
+        "owner": "tidelands",
+        "repo": "pi32v2-isa",
+        "rev": "afcf24b4e16b646df32c6c36028f14056d91d513",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tidelands",
+        "repo": "pi32v2-isa",
+        "rev": "afcf24b4e16b646df32c6c36028f14056d91d513",
+        "type": "github"
+      }
+    },
     "riscv-test-env": {
       "flake": false,
       "locked": {
@@ -50,6 +67,7 @@
     "root": {
       "inputs": {
         "nixpkgs": "nixpkgs",
+        "pi32v2-isa": "pi32v2-isa",
         "riscv-test-env": "riscv-test-env",
         "riscv-tests": "riscv-tests"
       }

@@ -7,12 +7,19 @@ import com.cpucompat.cpu.Cpu;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.cpu.aarch64.AArch64Cpu;
 import com.cpucompat.cpu.arm.ArmCpu;
+import com.cpucompat.Arch;
+import com.cpucompat.cpu.pi32v2.Pi32V2Cpu;
+import com.cpucompat.cpu.ppc.PowerPc64Cpu;
 import com.cpucompat.cpu.ppc.PowerPcCpu;
+import com.cpucompat.cpu.riscv.Riscv128Cpu;
 import com.cpucompat.cpu.riscv.Riscv32Cpu;
 import com.cpucompat.cpu.riscv.RiscvCpu;
 import com.cpucompat.cpu.x86.X86Cpu;
+import com.cpucompat.cpu.x86.X86_16Cpu;
+import com.cpucompat.cpu.xtensa.XtensaCpu;
 import com.cpucompat.elf.ElfLoader;
 import com.cpucompat.elf.LoadedElf;
+import com.cpucompat.elf.RawImageLoader;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
 import com.cpucompat.sys.SyscallHandler;
@@ -34,7 +41,15 @@ public final class CpuContext {
 
     public int runProgram(byte[] image) {
         Memory memory = new Memory();
-        LoadedElf elf = ElfLoader.load(image, memory);
+        LoadedElf elf;
+        if (RawImageLoader.isX86_16(image)) {
+            memory.mapRegion(0, RawImageLoader.MEMORY_TOP);
+            long entry = RawImageLoader.loadX86_16(image, memory);
+            elf = new LoadedElf(Arch.X86_16, entry, 0, 0, RawImageLoader.MEMORY_TOP,
+                    java.util.List.of());
+        } else {
+            elf = ElfLoader.load(image, memory);
+        }
 
         OptionValues options = env.getOptions();
         long maxSteps = options.get(CpuLanguage.MaxSteps);
@@ -42,7 +57,9 @@ public final class CpuContext {
 
         int addressBits = elf.arch().addressBits();
         long stackTop = SyscallHandler.stackTop(addressBits);
-        memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
+        if (elf.arch() != Arch.X86_16) {
+            memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
+        }
         String encodedEnv = options.get(CpuLanguage.GuestEnv);
         String[] environment = encodedEnv == null || encodedEnv.isEmpty()
                 ? new String[0]
@@ -59,7 +76,13 @@ public final class CpuContext {
             case ARM32 -> new ArmCpu(memory, syscalls);
             case RISCV64 -> new RiscvCpu(memory, syscalls);
             case RISCV32 -> new Riscv32Cpu(memory, syscalls);
+            case RISCV128 -> new Riscv128Cpu(memory, syscalls);
             case PPC32 -> new PowerPcCpu(memory, syscalls);
+            case PPC64_BE -> new PowerPc64Cpu(memory, syscalls, false);
+            case PPC64_LE -> new PowerPc64Cpu(memory, syscalls, true);
+            case X86_16 -> new X86_16Cpu(memory, syscalls);
+            case XTENSA -> new XtensaCpu(memory, syscalls);
+            case PI32V2 -> new Pi32V2Cpu(memory, syscalls);
         };
         cpu.init(elf.entry(), stackPointer);
 
@@ -93,7 +116,7 @@ public final class CpuContext {
         if (arguments == null || arguments.length == 0) {
             arguments = new String[]{"program"};
         }
-        int wordSize = addressBits == 32 ? 4 : 8;
+        int wordSize = addressBits == 16 ? 2 : addressBits == 32 ? 4 : 8;
         long[] argv = new long[arguments.length];
         long[] envp = new long[environment.length];
         long cursor = stackTop;
