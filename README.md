@@ -103,7 +103,8 @@ big-endian. The loader rejects dynamic executables (`PT_INTERP` or
 `PT_DYNAMIC`) and non-ELF input. Both `ET_EXEC` and simple `ET_DYN` images are
 accepted. The initial stack uses native word size (8 bytes for 64-bit guests,
 4 bytes for 32-bit guests) and endianness of the guest. It contains `argc`,
-`argv`, a null `envp`, and `AT_PAGESZ`, `AT_ENTRY`, `AT_NULL` entries.
+`argv`, `envp` (empty by default, or filled by `-E`), and `AT_PAGESZ`,
+`AT_ENTRY`, `AT_NULL` entries.
 
 ### x86-64
 
