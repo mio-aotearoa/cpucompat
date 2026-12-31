@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat;
 
+import com.cpucompat.embedded.EmbeddedRunner;
 import com.cpucompat.truffle.CpuLanguage;
 import java.io.File;
 import java.io.IOException;
@@ -18,18 +19,20 @@ import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Source;
 import org.graalvm.polyglot.Value;
 
-/** Command line launcher for static ELF64 guest programs. */
+/** Command line launcher for ELF, raw images, WebAssembly and LLVM bitcode. */
 public final class Main {
     private static final String USAGE = """
-            usage: cpucompat [options] <elf-file> [guest arguments...]
+            usage: cpucompat [options] <program> [guest arguments...]
 
-            Runs a static ELF executable for x86-64, x86-32, x86-16, AArch64, ARMv7,
-            RISC-V 64, RISC-V 32, RISC-V 128, PowerPC 32, PowerPC 64, Xtensa
-            or pi32v2.
+            Runs a static ELF or raw image for x86-64, x86-32, x86-16, AArch64, ARMv7,
+            RISC-V 64, RISC-V 32, RISC-V 128, PowerPC 32, PowerPC 64, Xtensa,
+            RDNA 4, FDS or pi32v2, a WebAssembly module with GraalWasm, or an
+            LLVM bitcode file with Sulong.
             QEMU user-mode options are accepted for compatibility.
 
             options:
               --max-steps N   stop after N guest instructions (0 = unlimited)
+              --allow-llvm    allow trusted LLVM bitcode full host access
               --trace         write guest system calls to stderr
               -strace         alias for --trace
               -L PATH         accept a QEMU guest root prefix (not needed for static ELF)
@@ -56,6 +59,7 @@ public final class Main {
     static int run(String[] args, PrintStream out, PrintStream err) {
         long maxSteps = 100_000_000L;
         boolean trace = false;
+        boolean allowLlvm = false;
         String path = null;
         String argv0 = null;
         Map<String, String> guestEnvironment = new LinkedHashMap<>();
@@ -71,6 +75,10 @@ public final class Main {
                 if (argument.equals("--version") || argument.equals("-version")) {
                     out.println("cpucompat 0.1.0");
                     return 0;
+                }
+                if (argument.equals("--allow-llvm")) {
+                    allowLlvm = true;
+                    continue;
                 }
                 if (argument.equals("--trace") || argument.equals("-strace")) {
                     trace = true;
@@ -178,6 +186,29 @@ public final class Main {
         File file = new File(path);
         if (!file.isFile()) {
             err.println("cpucompat: cannot open " + path);
+            return 2;
+        }
+
+        try {
+            EmbeddedRunner.Kind kind = EmbeddedRunner.detect(file);
+            if (kind == EmbeddedRunner.Kind.WASM) {
+                return EmbeddedRunner.runWasm(file, guestArguments.toArray(String[]::new), out, err);
+            }
+            if (kind == EmbeddedRunner.Kind.LLVM) {
+                if (!allowLlvm) {
+                    err.println("cpucompat: trusted LLVM bitcode requires --allow-llvm (full host access)");
+                    return 2;
+                }
+                return EmbeddedRunner.runLlvm(file, guestArguments.toArray(String[]::new), out, err);
+            }
+        } catch (PolyglotException e) {
+            if (e.isExit()) {
+                return e.getExitStatus();
+            }
+            err.println("cpucompat: " + e.getMessage());
+            return 2;
+        } catch (IOException e) {
+            err.println("cpucompat: " + e.getMessage());
             return 2;
         }
 

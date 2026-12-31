@@ -43,7 +43,7 @@
           pname = "cpucompat";
           version = "0.1.0";
           src = ./.;
-          mvnHash = "sha256-wYnBOvWJi0tlRkBC7W8YkN70wdWNrkLbqPvKa+tGSNU=";
+          mvnHash = "sha256-uVqBuVc+FcdRRIYn52c6DV3qhB9Zc+1/ECjvwbLjrKk=";
           doCheck = false;
 
           nativeBuildInputs = [ pkgs.makeWrapper ];
@@ -54,7 +54,7 @@
             install -Dm644 target/${pname}-${version}.jar $out/share/java/cpucompat.jar
             makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat \
               --add-flags "-jar $out/share/java/cpucompat.jar"
-            for arch in x86_64 i386 aarch64 arm riscv64 riscv128 riscv32 ppc ppc64 ppc64le xtensa pi32v2 x86_16; do
+            for arch in x86_64 i386 aarch64 arm riscv64 riscv128 riscv32 ppc ppc64 ppc64le xtensa pi32v2 x86_16 rdna4 fds; do
               makeWrapper ${pkgs.jre}/bin/java $out/bin/cpucompat-qemu-$arch \
                 --add-flags "-jar $out/share/java/cpucompat.jar"
             done

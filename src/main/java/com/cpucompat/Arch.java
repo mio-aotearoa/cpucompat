@@ -17,7 +17,9 @@ public enum Arch {
     PPC64_LE("PowerPC 64 LE", 21, 64, true),
     XTENSA("Xtensa", 94, 32, true),
     PI32V2("pi32v2", 241, 32, true),
-    X86_16("x86-16", 0, 16, true);
+    X86_16("x86-16", 0, 16, true),
+    RDNA4("RDNA 4", 0, 64, true),
+    FDS("FDS", 0, 32, true);
 
     /** Custom ELF64 e_flags bit that selects RISC-V 128 (no official ELF class exists). */
     public static final int RISCV128_ELF_FLAG = 0x80;

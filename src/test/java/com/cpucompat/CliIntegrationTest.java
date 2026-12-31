@@ -39,13 +39,29 @@ class CliIntegrationTest {
                 {"examples/hello-riscv128.elf", "Hello from RISC-V 128\n"},
                 {"examples/hello-xtensa.elf", "Hello from Xtensa\n"},
                 {"examples/hello-pi32v2.elf", "Hello from pi32v2\n"},
-                {"examples/hello-x86_16.bin", "Hello from x86-16\n"}
+                {"examples/hello-x86_16.bin", "Hello from x86-16\n"},
+                {"examples/hello-rdna4.bin", "Hello from RDNA 4\n"},
+                {"examples/hello-fds.bin", "Hello from FDS\n"}
         };
         for (int i = 0; i < cases.length; i++) {
             Result result = run(cases[i][0]);
             assertEquals(0, result.exitCode, cases[i][0] + ": " + result.err);
             assertEquals(cases[i][1], result.out, cases[i][0]);
         }
+    }
+
+    @Test
+    void embeddedPrograms(@org.junit.jupiter.api.io.TempDir java.nio.file.Path dir) throws Exception {
+        var file = dir.resolve("program");
+        // (module (func (export "main") (result i32) i32.const 42))
+        java.nio.file.Files.write(file, java.util.HexFormat.of().parseHex(
+                "0061736d010000000105016000017f03020100070801046d61696e00000a06010400412a0b"));
+        Result wasm = run(file.toString());
+        assertEquals(42, wasm.exitCode, wasm.err);
+        java.nio.file.Files.write(file, new byte[]{'B', 'C', (byte) 0xc0, (byte) 0xde});
+        Result llvm = run(file.toString());
+        assertEquals(2, llvm.exitCode);
+        assertTrue(llvm.err.contains("--allow-llvm"), llvm.err);
     }
 
     @Test

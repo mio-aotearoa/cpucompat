@@ -207,7 +207,7 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
-        // AArch64 and RISC-V share the Linux asm-generic numbering.
+        // AArch64, RISC-V, Xtensa, FDS and RDNA 4 share the Linux asm-generic numbering.
         return switch ((int) number) {
             case 57 -> OP_CLOSE;
             case 63 -> OP_READ;

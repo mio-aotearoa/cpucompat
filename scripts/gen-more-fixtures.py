@@ -7,6 +7,8 @@ This script writes:
   examples/hello-ppc64le.elf
   examples/hello-riscv128.elf
   examples/hello-x86_16.bin
+  examples/hello-rdna4.bin
+  examples/hello-fds.bin
 
 The pi32v2 fixture is built with the reference assembler/linker from
 tidelands/pi32v2-isa; see README.md.
@@ -156,6 +158,48 @@ def x86_16_hello():
     return header + bytes(code) + msg
 
 
+def rdna4_sopk(op, sdst, simm):
+    return 0xB0000000 | (op << 23) | (sdst << 16) | (simm & 0xFFFF)
+
+
+def rdna4_sopp(op, simm=0):
+    return 0xBF800000 | (op << 16) | (simm & 0xFFFF)
+
+
+def rdna4_hello():
+    msg = b"Hello from RDNA 4\n"
+    load = 0x1000
+    # S_MOVK_I32 s0, 64 (write); s1 = 1; s2 = message; s3 = length.
+    words = [
+        rdna4_sopk(0, 0, 64),
+        rdna4_sopk(0, 1, 1),
+        rdna4_sopk(0, 2, 0),
+        rdna4_sopk(0, 3, len(msg)),
+        rdna4_sopp(63),             # project S_SYSCALL extension
+        rdna4_sopk(0, 0, 93),       # exit
+        rdna4_sopk(0, 1, 0),
+        rdna4_sopp(63),
+        rdna4_sopp(48),             # S_ENDPGM
+    ]
+    msg_addr = load + len(words) * 4
+    words[2] = rdna4_sopk(0, 2, msg_addr)
+    code = b"".join(struct.pack("<I", w) for w in words)
+    header = b"RDNA" + struct.pack("<III", load, load, len(code) + len(msg))
+    return header + code + msg
+
+
+def fds_hello():
+    message = b"Hello from FDS\n"
+    load = 0x200
+    # ABS loads GR1, MLD copies it to the memory-mapped GR2-GR4.
+    words = [0x8001, 0x4FC1, 0x8000, 0x4FC2, 0x8000 | len(message), 0x4FC3,
+             0x8040, 0xFFFF, 0x8000, 0x4FC1, 0x805D, 0xFFFF]
+    words[2] |= load // 2 + len(words)
+    payload = struct.pack(f"<{len(words)}H", *words) + message
+    payload += bytes(len(payload) % 2)
+    return struct.pack("<4sIII", b"FDS\0", load, load, len(payload)) + payload
+
+
 def main():
     root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "examples")
     os.makedirs(root, exist_ok=True)
@@ -165,6 +209,8 @@ def main():
         "hello-ppc64le.elf": build_elf64(21, ppc_hello(True), flags=0, little=True),
         "hello-riscv128.elf": build_elf64(243, riscv128_hello(), flags=0x80),
         "hello-x86_16.bin": x86_16_hello(),
+        "hello-rdna4.bin": rdna4_hello(),
+        "hello-fds.bin": fds_hello(),
     }
     for name, image in outputs.items():
         path = os.path.join(root, name)

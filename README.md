@@ -2,8 +2,9 @@
 
 A user-mode instruction-set interpreter for **x86-64**, **x86-32**, **x86-16**,
 **AArch64**, **ARMv7**, **RISC-V 64**, **RISC-V 128**, **RISC-V 32**,
-**PowerPC 32**, **PowerPC 64** (big- and little-endian), **JieLi pi32v2**, and
-**Xtensa LX6/LX7**, implemented in Java as a GraalVM Truffle language.
+**PowerPC 32**, **PowerPC 64** (big- and little-endian), **JieLi pi32v2**,
+**Xtensa LX6/LX7**, **Voyager FDS**, and **AMD RDNA 4** (Wave32 integer subset), implemented in
+Java as a GraalVM Truffle language.
 
 It loads static ELF32/ELF64 executables, builds a Linux-style initial stack,
 runs the guest CPU loop, and handles a small set of Linux system calls.
@@ -31,6 +32,8 @@ java -jar target/cpucompat-0.1.0.jar examples/hello-riscv128.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-xtensa.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-pi32v2.elf
 java -jar target/cpucompat-0.1.0.jar examples/hello-x86_16.bin
+java -jar target/cpucompat-0.1.0.jar examples/hello-rdna4.bin
+java -jar target/cpucompat-0.1.0.jar examples/hello-fds.bin
 ```
 
 Output:
@@ -49,22 +52,32 @@ Hello from RISC-V 128
 Hello from Xtensa
 Hello from pi32v2
 Hello from x86-16
+Hello from RDNA 4
+Hello from FDS
 ```
 
 The architecture is selected from the ELF class and `e_machine` field, with
-two extensions described below: RISC-V 128 uses `e_flags`, and 16-bit x86 uses
-a raw `X16\0` image instead of ELF.
+four extensions described below: RISC-V 128 uses `e_flags`, 16-bit x86 uses a
+raw `X16\0` image, RDNA 4 uses `RDNA`, and Voyager FDS uses `FDS\0`.
 
 ```
-usage: cpucompat [options] <elf-file> [guest arguments...]
+usage: cpucompat [options] <program> [guest arguments...]
 
 options:
   --max-steps N   stop after N guest instructions (0 = unlimited)
+  --allow-llvm    allow trusted LLVM bitcode full host access
   --trace         write guest system calls to stderr
   -h, --help      show this help
 ```
 
-The same engine is available through the Polyglot API:
+The CLI also recognizes WebAssembly and LLVM bitcode by magic bytes or by
+the `.wasm` and `.bc` extensions. GraalWasm runs a WASI `_start` or a
+zero-argument `main` export. Sulong runs LLVM programs with **full host
+access**. Only use `cpucompat --allow-llvm program.bc` with trusted input.
+The CPU instruction limit, syscall tracing and guest environment options
+do not apply to these two runtimes.
+
+The CPU interpreter is available through the Polyglot API:
 
 ```java
 try (Context context = Context.newBuilder("cpucompat")
@@ -85,7 +98,8 @@ The CLI also accepts QEMU user-mode options: `-strace`, `-L PATH`, `-E VAR=VALUE
 `cpucompat-qemu-i386`, `cpucompat-qemu-aarch64`, `cpucompat-qemu-arm`,
 `cpucompat-qemu-riscv64`, `cpucompat-qemu-riscv128`, `cpucompat-qemu-riscv32`,
 `cpucompat-qemu-ppc`, `cpucompat-qemu-ppc64`, `cpucompat-qemu-ppc64le`,
-`cpucompat-qemu-xtensa`, `cpucompat-qemu-pi32v2`, and `cpucompat-qemu-x86_16`.
+`cpucompat-qemu-xtensa`, `cpucompat-qemu-pi32v2`, `cpucompat-qemu-x86_16`, `cpucompat-qemu-fds`, and
+`cpucompat-qemu-rdna4`.
 Guest arguments and environment entries from `-E` are passed on the initial stack.
 `-L`, `-cpu`, `-d`, `-D`, `-B`, `-R`, `-p`, `-g`, `-G`, and single-step options
 are accepted for compatibility where the interpreter can ignore them.
@@ -307,6 +321,56 @@ Not implemented: 16-bit narrow instructions, windowed register calls
 (`CALL4`/`CALL8`/`CALL12`, `ENTRY`, `RETW`), floating point and SIMD, MAC16,
 and cache/MMU control.
 
+### Voyager FDS
+
+The FDS core uses the raw header described below with magic `FDS\0`.
+Entry, load address and payload length are even byte quantities. The program
+counter addresses 4096 words, and the full data space holds 16384 little-endian
+16-bit words. There is no Linux startup stack. Hardware I/O and timer delays
+are stubbed. MCX adds its immediate only when the index register is nonzero.
+
+The project reserves word `0xffff` for system calls. GR1 holds the asm-generic
+call number and receives the result. GR2 through GR4 carry arguments.
+For read (63) and write (64), GR3 is a word address and GR4 is a byte count.
+Exit (93) takes its status from GR2.
+
+### AMD RDNA 4
+
+Wave32 integer interpreter for the RDNA 4 ISA described in AMD's
+"RDNA4" Instruction Set Architecture Reference Guide. RDNA 4 is a GPU ISA and
+has no Linux user-mode execution ABI, so the core loads a flat raw image. The
+header matches the x86-16 layout above, but the magic is `RDNA`: entry `u32`,
+load address `u32`, and image size `u32`, all little-endian. Code and data are
+mapped at the load address. The 64-bit initial stack pointer is stored in the
+SGPR pair `s30:s31`, and EXEC starts as `0xFFFFFFFF` (all 32 lanes active).
+
+Implemented:
+
+- SALU formats SOP1, SOP2, SOPK, SOPC, and SOPP: 32-bit integer arithmetic,
+  carry and overflow, shifts, bitwise operations, bitfields, bit counts,
+  compares, conditional moves and selects, `SAVEEXEC`/`WREXEC`, branches, and
+  `S_ENDPGM`.
+- VALU formats VOP1, VOP2, VOP3, and VOPC: 32-bit vector moves, arithmetic,
+  shifts, bitwise operations, min/max, 24-bit multiply, packed compare masks,
+  `V_CNDMASK_B32`, compare-mask writing to VCC/EXEC, and selected three-input
+  integer instructions.
+- SMEM scalar loads (`S_LOAD_B8`-style narrow loads, `S_LOAD_B32`, `S_LOAD_B64`)
+  and VDS data-share loads/stores (8, 16, 32, and 64 bits). The data-share
+  address space maps directly to guest memory, with no separate LDS aperture.
+- All 32 lanes of a Wave32 wave, 256 VGPRs, 106 SGPRs, VCC, EXEC, SCC, M0, and
+  TTMP registers.
+
+RDNA 4 uses project-defined conventions for user-mode I/O. The reserved SOPP
+opcode 63 is treated as `S_SYSCALL`. The call number is in `s0`, arguments are
+in `s1` through `s6` (low 32 bits), and the result is written to `s0`. Call
+numbers are the Linux asm-generic numbers (`write=64`, `exit=93`, and so on).
+`S_ENDPGM` exits with the low 8 bits of `s0` as the status code.
+
+Not implemented: floating point and vector floating point, 64-bit vector
+integer operations, wave64, matrix/WMMA, texture and image instructions,
+buffer resource descriptors, atomics, DPP and SDWA, and privileged or trap
+handler instructions.
+
 ### RISC-V 64 and RISC-V 32
 
 Implemented: RV64IM and RV32IM (base integer set plus the M extension). The
@@ -361,20 +425,20 @@ Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 The same operations are exposed under each architecture's Linux system call
 numbers:
 
-| Operation | x86-64 | x86-32/16 | AArch64 | ARM/pi32v2 | RISC-V 32/64/128 | PowerPC 32/64 | Xtensa |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 | 63 |
-| `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 | 64 |
-| `close` | 3 | 6 | 57 | 6 | 57 | 6 | 57 |
-| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 |
-| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 | 215 |
-| `brk` | 12 | 45 | 214 | 45 | 214 | 45 | 214 |
-| `exit` | 60 | 1 | 93 | 1 | 93 | 1/0 | 93 |
-| `exit_group` | 231 | 252 | 94 | 248 | 94 | 234/234 | 94 |
+| Operation | x86-64 | x86-32/16 | AArch64 | ARM/pi32v2 | RISC-V 32/64/128 | PowerPC 32/64 | Xtensa | RDNA 4 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 | 63 | 63 |
+| `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 | 64 | 64 |
+| `close` | 3 | 6 | 57 | 6 | 57 | 6 | 57 | 57 |
+| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 222 |
+| `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 | 215 | 215 |
+| `brk` | 12 | 45 | 214 | 45 | 214 | 45 | 214 | 214 |
+| `exit` | 60 | 1 | 93 | 1 | 93 | 1/0 | 93 | 93 |
+| `exit_group` | 231 | 252 | 94 | 248 | 94 | 234/234 | 94 | 94 |
 
 ARM and pi32v2 use the Linux EABI numbers (`write=4`, `exit=1`); PowerPC 64
 uses `exit=0` (and `exit_group=234`) as in the Linux PowerPC64 ABI; AArch64,
-RISC-V, and Xtensa use asm-generic numbers. x86-16 uses the x86-32 `INT 0x80`
+RISC-V, Xtensa, and RDNA 4 use asm-generic numbers. x86-16 uses the x86-32 `INT 0x80`
 numbering. `read` and `write` map directly to the host
 `InputStream`/`OutputStream` given to the Truffle context. Anonymous `mmap`
 returns memory from a fixed address range (`0x700000000000` for 64-bit,
@@ -427,7 +491,10 @@ src/main/java/com/cpucompat/
   cpu/xtensa/XtensaCpu.java  Xtensa LX6/LX7 24-bit subset
   cpu/pi32v2/Pi32V2Cpu.java  JieLi pi32v2 CPU
   cpu/x86/X86_16Cpu.java     16-bit x86 CPU
-  elf/RawImageLoader.java    x86-16 X16 raw image loader
+  cpu/fds/FdsCpu.java        Voyager FDS CPU
+  embedded/EmbeddedRunner.java  GraalWasm and Sulong CLI support
+  cpu/rdna4/Rdna4Cpu.java    RDNA 4 Wave32 integer CPU
+  elf/RawImageLoader.java    x86-16, FDS and RDNA 4 raw image loader
   truffle/CpuLanguage.java  Truffle registration, options, parse, root node
   truffle/CpuContext.java   guest process startup and execution loop
 src/test/java/...           unit tests and end-to-end Truffle tests
@@ -451,15 +518,15 @@ mvn test
 The test suite checks:
 
 - the hand-written hello-world fixtures through the full Truffle CLI on all
-  thirteen architectures,
+  fifteen architectures,
 - compiled freestanding C programs on all seven architectures (loop, function
   calls, stack frames, decimal output, `argc`/`argv`, exit status),
 - the official RISC-V ISA tests `rv64ui`, `rv64um`, `rv32ui`, `rv32um` from
   `riscv-tests` (119 prebuilt ELF fixtures, run as JUnit dynamic tests),
 - direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
   `push`/`pop`, 128-bit RISC-V wraparound, PowerPC 64 in both byte orders,
-  pi32v2 arithmetic/stack/branches, Xtensa and x86-16 arithmetic, and the exit
-  system call,
+  pi32v2 arithmetic/stack/branches, Xtensa and x86-16 arithmetic, RDNA 4
+  scalar/vector/memory operations, and the exit system call,
 - step limit, syscall tracing, and usage errors.
 
 Prebuilt fixtures in `examples/`:
@@ -470,7 +537,7 @@ Prebuilt fixtures in `examples/`:
 - `hello-x86_32.elf`, `hello-arm.elf`, `hello-ppc.elf` (assembled from
   `hello-*.s` with Zig's clang),
 - `hello-ppc64.elf`, `hello-ppc64le.elf`, `hello-riscv128.elf`,
-  `hello-xtensa.elf`, `hello-x86_16.bin` (generated by
+  `hello-xtensa.elf`, `hello-x86_16.bin`, `hello-rdna4.bin`, `hello-fds.bin` (generated by
   `scripts/gen-more-fixtures.py`),
 - `hello-pi32v2.elf` (assembled and linked from `hello-pi32v2.s` by the pinned
   `pi32v2-isa` tools via `scripts/gen-pi32v2-fixture.sh`),
@@ -489,9 +556,10 @@ The C fixtures use inline system call assembly, so they need no libc.
 - Unsupported instructions raise a clear diagnostic with the instruction word
   and program counter.
 - Each architecture implements a practical integer subset, not the full ISA.
-- RISC-V 128 and x86-16 use the project-defined formats above because no
-  standard Linux user-mode ABI exists for them; JieLi pi32v2 uses the project's
-  ARM EABI system call convention.
+- RISC-V 128, x86-16, and RDNA 4 use the project-defined formats above because
+  no standard Linux user-mode ABI exists for them; JieLi pi32v2 uses the
+  project's ARM EABI system call convention, and RDNA 4 uses the `S_SYSCALL`
+  extension and register convention described above.
 - PowerPC 32 is big-endian only; PowerPC 64 supports both byte orders.
 - Xtensa support is 24-bit non-windowed only; 16-bit narrow and windowed call
   instructions are not implemented.

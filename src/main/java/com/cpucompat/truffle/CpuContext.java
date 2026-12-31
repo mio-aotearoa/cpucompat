@@ -6,11 +6,13 @@ package com.cpucompat.truffle;
 import com.cpucompat.cpu.Cpu;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.cpu.aarch64.AArch64Cpu;
+import com.cpucompat.cpu.fds.FdsCpu;
 import com.cpucompat.cpu.arm.ArmCpu;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.pi32v2.Pi32V2Cpu;
 import com.cpucompat.cpu.ppc.PowerPc64Cpu;
 import com.cpucompat.cpu.ppc.PowerPcCpu;
+import com.cpucompat.cpu.rdna4.Rdna4Cpu;
 import com.cpucompat.cpu.riscv.Riscv128Cpu;
 import com.cpucompat.cpu.riscv.Riscv32Cpu;
 import com.cpucompat.cpu.riscv.RiscvCpu;
@@ -43,10 +45,17 @@ public final class CpuContext {
         Memory memory = new Memory();
         LoadedElf elf;
         if (RawImageLoader.isX86_16(image)) {
-            memory.mapRegion(0, RawImageLoader.MEMORY_TOP);
             long entry = RawImageLoader.loadX86_16(image, memory);
             elf = new LoadedElf(Arch.X86_16, entry, 0, 0, RawImageLoader.MEMORY_TOP,
                     java.util.List.of());
+        } else if (RawImageLoader.isRdna4(image)) {
+            RawImageLoader.RawImage loaded = RawImageLoader.loadRdna4(image, memory);
+            elf = new LoadedElf(Arch.RDNA4, loaded.entry(), 0, loaded.loadAddress(),
+                    loaded.loadAddress() + loaded.size(), java.util.List.of());
+        } else if (RawImageLoader.isFds(image)) {
+            RawImageLoader.RawImage loaded = RawImageLoader.loadFds(image, memory);
+            elf = new LoadedElf(Arch.FDS, loaded.entry(), 0, loaded.loadAddress(),
+                    loaded.loadAddress() + loaded.size(), java.util.List.of());
         } else {
             elf = ElfLoader.load(image, memory);
         }
@@ -57,14 +66,14 @@ public final class CpuContext {
 
         int addressBits = elf.arch().addressBits();
         long stackTop = SyscallHandler.stackTop(addressBits);
-        if (elf.arch() != Arch.X86_16) {
+        if (elf.arch() != Arch.X86_16 && elf.arch() != Arch.FDS) {
             memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
         }
         String encodedEnv = options.get(CpuLanguage.GuestEnv);
         String[] environment = encodedEnv == null || encodedEnv.isEmpty()
                 ? new String[0]
                 : new String(Base64.getDecoder().decode(encodedEnv), StandardCharsets.UTF_8).split("\u0000");
-        long stackPointer = buildInitialStack(memory, stackTop, elf.entry(), addressBits,
+        long stackPointer = elf.arch() == Arch.FDS ? 0 : buildInitialStack(memory, stackTop, elf.entry(), addressBits,
                 elf.arch().littleEndian(), environment);
 
         SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
@@ -83,6 +92,8 @@ public final class CpuContext {
             case X86_16 -> new X86_16Cpu(memory, syscalls);
             case XTENSA -> new XtensaCpu(memory, syscalls);
             case PI32V2 -> new Pi32V2Cpu(memory, syscalls);
+            case RDNA4 -> new Rdna4Cpu(memory, syscalls);
+            case FDS -> new FdsCpu(memory, syscalls);
         };
         cpu.init(elf.entry(), stackPointer);
 
