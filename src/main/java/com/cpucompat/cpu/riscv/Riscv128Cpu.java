@@ -5,6 +5,7 @@ package com.cpucompat.cpu.riscv;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 import java.math.BigInteger;
@@ -25,6 +26,7 @@ public final class Riscv128Cpu extends AbstractCpu {
     private static final BigInteger MASK64 = BigInteger.ONE.shiftLeft(64).subtract(BigInteger.ONE);
 
     private final BigInteger[] x = new BigInteger[32];
+    private final InstructionCache insnCache = new InstructionCache();
     private final BigInteger[] csr = new BigInteger[4096];
 
     public Riscv128Cpu(Memory memory, SyscallHandler syscalls) {
@@ -75,7 +77,7 @@ public final class Riscv128Cpu extends AbstractCpu {
     @Override
     public void step() {
         long at = pc;
-        long insn = memory.read32(at);
+        long insn = insnCache.fetch32(memory, at);
         long next = at + 4;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;

@@ -5,6 +5,7 @@ package com.cpucompat.cpu.aarch64;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -16,6 +17,37 @@ import com.cpucompat.sys.SyscallHandler;
  */
 public final class AArch64Cpu extends AbstractCpu {
     private final long[] x = new long[31];
+    private final InstructionCache insnCache = new InstructionCache();
+    private static final int KIND_CACHE_SIZE = 16384;
+    private static final int K_SLOW = 0;
+    private static final int K_ADR = 1;
+    private static final int K_ADDSUB_IMM = 2;
+    private static final int K_LOGICAL_IMM = 3;
+    private static final int K_MOVEWIDE = 4;
+    private static final int K_BITFIELD = 5;
+    private static final int K_EXTR = 6;
+    private static final int K_LOGICAL_REG = 7;
+    private static final int K_ADDSUB_REG = 8;
+    private static final int K_CSEL = 9;
+    private static final int K_DP2 = 10;
+    private static final int K_DP3 = 11;
+    private static final int K_PAIR = 12;
+    private static final int K_LOADSTORE_IMM = 13;
+    private static final int K_LOADSTORE_UNSCALED = 14;
+    private static final int K_LOAD_LITERAL = 15;
+    private static final int K_B = 16;
+    private static final int K_BCOND = 17;
+    private static final int K_CBZ = 18;
+    private static final int K_TBZ = 19;
+    private static final int K_BR = 20;
+    private static final int K_BLR = 21;
+    private static final int K_RET = 22;
+    private static final int K_SVC = 23;
+    private static final int K_NOP = 24;
+    private final long[] kindPc = new long[KIND_CACHE_SIZE];
+    private final long[] kindVersion = new long[KIND_CACHE_SIZE];
+    private final int[] kindWord = new int[KIND_CACHE_SIZE];
+    private final byte[] kindCode = new byte[KIND_CACHE_SIZE];
     private final long[] vlo = new long[32];
     private final long[] vhi = new long[32];
     private long sp;
@@ -38,6 +70,7 @@ public final class AArch64Cpu extends AbstractCpu {
         java.util.Arrays.fill(x, 0);
         java.util.Arrays.fill(vlo, 0);
         java.util.Arrays.fill(vhi, 0);
+        java.util.Arrays.fill(kindPc, Long.MIN_VALUE);
         pc = entry;
         sp = stackPointer;
         flagN = flagZ = flagC = flagV = false;
@@ -192,18 +225,119 @@ public final class AArch64Cpu extends AbstractCpu {
         return new long[]{w & mask, t & mask};
     }
 
+    private static int classify(long insn) {
+        if ((insn & 0x1F00_0000L) == 0x1000_0000L) {
+            return K_ADR;
+        }
+        if ((insn & 0x1F80_0000L) == 0x1100_0000L) {
+            return K_ADDSUB_IMM;
+        }
+        if ((insn & 0x1F80_0000L) == 0x1200_0000L) {
+            return K_LOGICAL_IMM;
+        }
+        if ((insn & 0x1F80_0000L) == 0x1280_0000L) {
+            return K_MOVEWIDE;
+        }
+        if ((insn & 0x1F80_0000L) == 0x1300_0000L) {
+            return K_BITFIELD;
+        }
+        if ((insn & 0x7F80_0000L) == 0x1380_0000L) {
+            return K_EXTR;
+        }
+        if ((insn & 0x1F00_0000L) == 0x0A00_0000L) {
+            return K_LOGICAL_REG;
+        }
+        if ((insn & 0x1F00_0000L) == 0x0B00_0000L) {
+            return K_ADDSUB_REG;
+        }
+        if ((insn & 0x1FE0_0000L) == 0x1A80_0000L) {
+            return K_CSEL;
+        }
+        if ((insn & 0x1FE0_0000L) == 0x1AC0_0000L) {
+            return K_DP2;
+        }
+        if ((insn & 0x7F00_0000L) == 0x1B00_0000L) {
+            return K_DP3;
+        }
+        if (((insn & 0x3C00_0000L) == 0x2800_0000L) || ((insn & 0x3C00_0000L) == 0x2C00_0000L)) {
+            return K_PAIR;
+        }
+        if ((insn & 0x3F00_0000L) == 0x3900_0000L) {
+            return K_LOADSTORE_IMM;
+        }
+        if ((insn & 0x3F00_0000L) == 0x3800_0000L) {
+            return K_LOADSTORE_UNSCALED;
+        }
+        if ((insn & 0x3F00_0000L) == 0x1800_0000L) {
+            return K_LOAD_LITERAL;
+        }
+        if ((insn & 0x7C00_0000L) == 0x1400_0000L) {
+            return K_B;
+        }
+        if ((insn & 0xFF00_0010L) == 0x5400_0000L) {
+            return K_BCOND;
+        }
+        if ((insn & 0x7E00_0000L) == 0x3400_0000L) {
+            return K_CBZ;
+        }
+        if ((insn & 0x7E00_0000L) == 0x3600_0000L) {
+            return K_TBZ;
+        }
+        if ((insn & 0xFFFF_FC1FL) == 0xD61F_0000L) {
+            return K_BR;
+        }
+        if ((insn & 0xFFFF_FC1FL) == 0xD63F_0000L) {
+            return K_BLR;
+        }
+        if ((insn & 0xFFFF_FC1FL) == 0xD65F_0000L) {
+            return K_RET;
+        }
+        if ((insn & 0xFFE0_001FL) == 0xD400_0001L) {
+            return K_SVC;
+        }
+        if (insn == 0xD503_201FL) {
+            return K_NOP;
+        }
+        return K_SLOW;
+    }
+
     @Override
     public void step() {
         long at = pc;
-        long insn = memory.read32(at);
+        long version = memory.codeVersion(at);
+        long insn;
+        int kind;
+        if (version >= 0) {
+            int slot = (int) (at >>> 2) & (KIND_CACHE_SIZE - 1);
+            if (kindPc[slot] == at && kindVersion[slot] == version) {
+                insn = kindWord[slot] & 0xFFFF_FFFFL;
+                kind = kindCode[slot] & 0xFF;
+            } else {
+                insn = insnCache.fetch32(memory, at);
+                kind = classify(insn);
+                kindPc[slot] = at;
+                kindVersion[slot] = version;
+                kindWord[slot] = (int) insn;
+                kindCode[slot] = (byte) kind;
+            }
+        } else {
+            insn = memory.read32(at);
+            kind = classify(insn);
+        }
         long next = at + 4;
         boolean sf = (insn & 0x8000_0000L) != 0;
         int rd = (int) (insn & 31);
         int rn = (int) ((insn >>> 5) & 31);
         int rm = (int) ((insn >>> 16) & 31);
+        if (kind == K_SLOW) {
+            throw unsupported(insn, at);
+        }
+        executeKind(kind, at, insn, next, sf, rd, rn, rm);
+    }
 
-        // ADR / ADRP
-        if ((insn & 0x1F00_0000L) == 0x1000_0000L) {
+    private void executeKind(int kind, long at, long insn, long next, boolean sf, int rd, int rn, int rm) {
+        switch (kind) {
+            case K_ADR -> {
             long immlo = (insn >>> 29) & 3;
             long immhi = (insn >>> 5) & 0x7FFFF;
             long imm = sx((immhi << 2) | immlo, 21);
@@ -214,10 +348,8 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Add/subtract (immediate)
-        if ((insn & 0x1F80_0000L) == 0x1100_0000L) {
+            }
+            case K_ADDSUB_IMM -> {
             boolean subtract = (insn & 0x4000_0000L) != 0;
             boolean setFlags = (insn & 0x2000_0000L) != 0;
             boolean sh = (insn & 0x0040_0000L) != 0;
@@ -237,10 +369,8 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Logical (immediate)
-        if ((insn & 0x1F80_0000L) == 0x1200_0000L) {
+            }
+            case K_LOGICAL_IMM -> {
             int opc = (int) ((insn >>> 29) & 3);
             int bigN = (int) ((insn >>> 22) & 1);
             int immr = (int) ((insn >>> 16) & 0x3F);
@@ -267,10 +397,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result, sf);
             pc = next;
             return;
-        }
-
-        // Move wide (immediate): MOVN / MOVZ / MOVK
-        if ((insn & 0x1F80_0000L) == 0x1280_0000L) {
+            }
+            case K_MOVEWIDE -> {
             int opc = (int) ((insn >>> 29) & 3);
             int hw = (int) ((insn >>> 21) & 3);
             long imm16 = (insn >>> 5) & 0xFFFF;
@@ -288,10 +416,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, value, sf);
             pc = next;
             return;
-        }
-
-        // Bitfield: SBFM / BFM / UBFM
-        if ((insn & 0x1F80_0000L) == 0x1300_0000L) {
+            }
+            case K_BITFIELD -> {
             int opc = (int) ((insn >>> 29) & 3);
             int bigN = (int) ((insn >>> 22) & 1);
             int immr = (int) ((insn >>> 16) & 0x3F);
@@ -324,10 +450,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result & mask, sf);
             pc = next;
             return;
-        }
-
-        // Extract register: EXTR
-        if ((insn & 0x7F80_0000L) == 0x1380_0000L) {
+            }
+            case K_EXTR -> {
             int imms = (int) ((insn >>> 10) & 0x3F);
             long a = readX(rn, sf);
             long b = readX(rm, sf);
@@ -344,10 +468,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result, sf);
             pc = next;
             return;
-        }
-
-        // Logical (shifted register)
-        if ((insn & 0x1F00_0000L) == 0x0A00_0000L) {
+            }
+            case K_LOGICAL_REG -> {
             int opc = (int) ((insn >>> 29) & 3);
             int shiftType = (int) ((insn >>> 22) & 3);
             int invert = (int) ((insn >>> 21) & 1);
@@ -374,10 +496,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result, sf);
             pc = next;
             return;
-        }
-
-        // Add/subtract (shifted or extended register)
-        if ((insn & 0x1F00_0000L) == 0x0B00_0000L) {
+            }
+            case K_ADDSUB_REG -> {
             boolean subtract = (insn & 0x4000_0000L) != 0;
             boolean setFlags = (insn & 0x2000_0000L) != 0;
             boolean extended = (insn & 0x0020_0000L) != 0;
@@ -415,10 +535,8 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Conditional select: CSEL / CSINC / CSINV / CSNEG
-        if ((insn & 0x1FE0_0000L) == 0x1A80_0000L) {
+            }
+            case K_CSEL -> {
             int op = (int) ((insn >>> 30) & 1);
             boolean setFlags = (insn & 0x2000_0000L) != 0;
             int op2 = (int) ((insn >>> 10) & 3);
@@ -443,10 +561,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result & mask, sf);
             pc = next;
             return;
-        }
-
-        // Data-processing (2 source): UDIV/SDIV and variable shifts
-        if ((insn & 0x1FE0_0000L) == 0x1AC0_0000L) {
+            }
+            case K_DP2 -> {
             int opcode = (int) ((insn >>> 10) & 0x3F);
             long result;
             if (opcode == 2 || opcode == 3) { // UDIV / SDIV
@@ -472,10 +588,8 @@ public final class AArch64Cpu extends AbstractCpu {
             writeX(rd, result, sf);
             pc = next;
             return;
-        }
-
-        // Data-processing (3 source): MADD/MSUB and the 64-bit high multiplies
-        if ((insn & 0x7F00_0000L) == 0x1B00_0000L) {
+            }
+            case K_DP3 -> {
             int op31 = (int) ((insn >>> 21) & 7);
             int o0 = (int) ((insn >>> 15) & 1);
             int ra = (int) ((insn >>> 10) & 31);
@@ -500,11 +614,9 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Load/store pair
-        boolean vectorPair = (insn & 0x3C00_0000L) == 0x2C00_0000L;
-        if ((insn & 0x3C00_0000L) == 0x2800_0000L || vectorPair) {
+            }
+            case K_PAIR -> {
+                boolean vectorPair = (insn & 0x3C00_0000L) == 0x2C00_0000L;
             int opc = (int) ((insn >>> 30) & 3);
             int mode = (int) ((insn >>> 23) & 7);
             boolean load = (insn & 0x0040_0000L) != 0;
@@ -578,10 +690,8 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Load/store register (unsigned immediate)
-        if ((insn & 0x3F00_0000L) == 0x3900_0000L) {
+            }
+            case K_LOADSTORE_IMM -> {
             int size = (int) ((insn >>> 30) & 3);
             int opc = (int) ((insn >>> 22) & 3);
             long imm12 = (insn >>> 10) & 0xFFF;
@@ -589,10 +699,8 @@ public final class AArch64Cpu extends AbstractCpu {
             loadOrStore(insn, at, size, opc, rd, address);
             pc = next;
             return;
-        }
-
-        // Load/store register (unscaled, post-index, pre-index, register offset)
-        if ((insn & 0x3F00_0000L) == 0x3800_0000L) {
+            }
+            case K_LOADSTORE_UNSCALED -> {
             int size = (int) ((insn >>> 30) & 3);
             int opc = (int) ((insn >>> 22) & 3);
             int mode = (int) ((insn >>> 10) & 3);
@@ -625,10 +733,8 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Load register (literal)
-        if ((insn & 0x3F00_0000L) == 0x1800_0000L) {
+            }
+            case K_LOAD_LITERAL -> {
             int opc = (int) ((insn >>> 30) & 3);
             long offset = sx((insn >>> 5) & 0x7FFFF, 19) << 2;
             long address = at + offset;
@@ -640,38 +746,30 @@ public final class AArch64Cpu extends AbstractCpu {
             }
             pc = next;
             return;
-        }
-
-        // Unconditional branch: B / BL
-        if ((insn & 0x7C00_0000L) == 0x1400_0000L) {
+            }
+            case K_B -> {
             long offset = sx(insn & 0x03FF_FFFFL, 26) << 2;
             if ((insn & 0x8000_0000L) != 0) {
                 writeX(30, next, true);
             }
             pc = at + offset;
             return;
-        }
-
-        // Conditional branch: B.cond
-        if ((insn & 0xFF00_0010L) == 0x5400_0000L) {
+            }
+            case K_BCOND -> {
             int cond = (int) (insn & 0xF);
             long offset = sx((insn >>> 5) & 0x7FFFF, 19) << 2;
             pc = conditionHolds(cond) ? at + offset : next;
             return;
-        }
-
-        // Compare and branch: CBZ / CBNZ
-        if ((insn & 0x7E00_0000L) == 0x3400_0000L) {
+            }
+            case K_CBZ -> {
             boolean nonzero = (insn & 0x0100_0000L) != 0;
             long offset = sx((insn >>> 5) & 0x7FFFF, 19) << 2;
             long value = readX(rd, sf);
             boolean taken = nonzero ? value != 0 : value == 0;
             pc = taken ? at + offset : next;
             return;
-        }
-
-        // Test and branch: TBZ / TBNZ
-        if ((insn & 0x7E00_0000L) == 0x3600_0000L) {
+            }
+            case K_TBZ -> {
             int bit = (int) ((((insn >>> 31) & 1) << 5) | ((insn >>> 19) & 0x1F));
             boolean nonzero = (insn & 0x0100_0000L) != 0;
             long offset = sx((insn >>> 5) & 0x3FFF, 14) << 2;
@@ -679,41 +777,35 @@ public final class AArch64Cpu extends AbstractCpu {
             boolean set = ((value >>> bit) & 1) != 0;
             pc = (set == nonzero) ? at + offset : next;
             return;
-        }
-
-        // Branch to register: BR / BLR / RET
-        if ((insn & 0xFFFF_FC1FL) == 0xD61F_0000L) { // BR
+            }
+            case K_BR -> {
             pc = readX(rn, true);
             return;
-        }
-        if ((insn & 0xFFFF_FC1FL) == 0xD63F_0000L) { // BLR
+            }
+            case K_BLR -> {
             long target = readX(rn, true);
             writeX(30, next, true);
             pc = target;
             return;
-        }
-        if ((insn & 0xFFFF_FC1FL) == 0xD65F_0000L) { // RET
+            }
+            case K_RET -> {
             pc = readX(rn, true);
             return;
-        }
-
-        // Supervisor call
-        if ((insn & 0xFFE0_001FL) == 0xD400_0001L) {
+            }
+            case K_SVC -> {
             long result = syscalls.dispatch(Arch.AARCH64, readX(8, true),
                     readX(0, true), readX(1, true), readX(2, true), readX(3, true),
                     readX(4, true), readX(5, true));
             writeX(0, result, true);
             pc = next;
             return;
-        }
-
-        // Hints (NOP is the one normally emitted for alignment)
-        if (insn == 0xD503_201FL) {
+            }
+            case K_NOP -> {
             pc = next;
             return;
+            }
+            default -> throw new IllegalStateException();
         }
-
-        throw unsupported(insn, at);
     }
 
     private void loadOrStore(long insn, long at, int size, int opc, int rt, long address) {

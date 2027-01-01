@@ -5,6 +5,7 @@ package com.cpucompat.cpu.arm;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
@@ -21,7 +22,25 @@ public final class ArmCpu extends AbstractCpu {
     private static final int LR = 14;
     private static final int PC = 15;
 
+    private static final int KIND_CACHE_SIZE = 16384;
+    private static final int K_SLOW = 0;
+    private static final int K_BRANCH = 1;
+    private static final int K_MOVEWIDE = 2;
+    private static final int K_DATAPROC = 3;
+    private static final int K_MULTIPLY = 4;
+    private static final int K_BITFIELD = 5;
+    private static final int K_EXTEND = 6;
+    private static final int K_LOADSTORE = 7;
+    private static final int K_LOADSTOREHALF = 8;
+    private static final int K_BLOCK = 9;
+    private static final int K_SVC = 10;
+
     private final long[] r = new long[16];
+    private final InstructionCache insnCache = new InstructionCache();
+    private final long[] kindPc = new long[KIND_CACHE_SIZE];
+    private final long[] kindVersion = new long[KIND_CACHE_SIZE];
+    private final int[] kindWord = new int[KIND_CACHE_SIZE];
+    private final byte[] kindCode = new byte[KIND_CACHE_SIZE];
     private boolean n;
     private boolean z;
     private boolean c;
@@ -40,6 +59,7 @@ public final class ArmCpu extends AbstractCpu {
     @Override
     public void init(long entry, long stackPointer) {
         java.util.Arrays.fill(r, 0);
+        java.util.Arrays.fill(kindPc, Long.MIN_VALUE);
         pc = entry & MASK;
         r[SP] = stackPointer & MASK;
         n = z = c = v = false;
@@ -179,10 +199,83 @@ public final class ArmCpu extends AbstractCpu {
         z = result == 0;
     }
 
+    private static int classify(long insn) {
+        if ((insn & 0x0E00_0000L) == 0x0A00_0000L) {
+            return K_BRANCH;
+        }
+        long branchMask = insn & 0x0FFF_FFF0L;
+        if (branchMask == 0x012F_FF10L || branchMask == 0x012F_FF30L || branchMask == 0x012F_FF20L) {
+            return K_BRANCH;
+        }
+        long code = insn & 0x0FF0_0000L;
+        if (code == 0x0300_0000L || code == 0x0340_0000L) {
+            return K_MOVEWIDE;
+        }
+        long halfKey = insn & 0x0FF0_00F0L;
+        if ((insn & 0x0C00_0000L) == 0 && (insn & 0x0E00_0090L) != 0x0000_0090L
+                && halfKey != 0x0100_0080L && halfKey != 0x0160_0080L) {
+            return K_DATAPROC;
+        }
+        long divideKey = insn & 0x0FF0_F0F0L;
+        if (divideKey == 0x0730_F010L || divideKey == 0x0710_F010L
+                || halfKey == 0x0100_0080L || halfKey == 0x0160_0080L
+                || (insn & 0x0FF0_00F0L) == 0x0060_0090L
+                || (insn & 0x0FC0_00F0L) == 0x0000_0090L
+                || (insn & 0x0F80_00F0L) == 0x0080_0090L) {
+            return K_MULTIPLY;
+        }
+        long bitKey = insn & 0x0FE0_0000L;
+        if (bitKey == 0x07A0_0000L || bitKey == 0x07C0_0000L || bitKey == 0x07E0_0000L) {
+            int op = (int) ((insn >>> 21) & 0xF);
+            long fixed = (insn >>> 4) & 7;
+            if ((op == 13 || op == 14 || op == 15) && (op == 14 ? fixed == 1 : fixed == 5)) {
+                return K_BITFIELD;
+            }
+        }
+        long extKey = insn & 0x0FFF_00F0L;
+        if (extKey == 0x06AF_0070L || extKey == 0x06EF_0070L
+                || extKey == 0x06BF_0070L || extKey == 0x06FF_0070L) {
+            return K_EXTEND;
+        }
+        if ((insn & 0x0C00_0000L) == 0x0400_0000L) {
+            return K_LOADSTORE;
+        }
+        if ((insn & 0x0E00_0090L) == 0x0000_0090L
+                && (((insn >>> 6) & 1) != 0 || ((insn >>> 5) & 1) != 0)) {
+            return K_LOADSTOREHALF;
+        }
+        if ((insn & 0x0E00_0000L) == 0x0800_0000L) {
+            return K_BLOCK;
+        }
+        if ((insn & 0x0F00_0000L) == 0x0F00_0000L) {
+            return K_SVC;
+        }
+        return K_SLOW;
+    }
+
     @Override
     public void step() {
         long at = pc & MASK;
-        long insn = memory.read32(at);
+        long version = memory.codeVersion(at);
+        long insn;
+        int kind;
+        if (version >= 0) {
+            int slot = (int) (at >>> 2) & (KIND_CACHE_SIZE - 1);
+            if (kindPc[slot] == at && kindVersion[slot] == version) {
+                insn = kindWord[slot] & MASK;
+                kind = kindCode[slot] & 0xFF;
+            } else {
+                insn = insnCache.fetch32(memory, at);
+                kind = classify(insn);
+                kindPc[slot] = at;
+                kindVersion[slot] = version;
+                kindWord[slot] = (int) insn;
+                kindCode[slot] = (byte) kind;
+            }
+        } else {
+            insn = memory.read32(at);
+            kind = classify(insn);
+        }
         pc = (at + 4) & MASK;
         int cond = (int) ((insn >>> 28) & 0xF);
         if (!condition(cond)) {
@@ -191,38 +284,27 @@ public final class ArmCpu extends AbstractCpu {
         if (insn == 0xE320F000L || (insn & 0x0FFF_FFF0L) == 0x0320_F000L) {
             return; // NOP and hints
         }
-        if (execBranch(insn, at)) {
-            return;
+        switch (kind) {
+            case K_BRANCH -> execBranch(insn, at);
+            case K_MOVEWIDE -> execMoveWide(insn, at);
+            case K_DATAPROC -> execDataProcessing(insn, at);
+            case K_MULTIPLY -> execMultiply(insn, at);
+            case K_BITFIELD -> execBitField(insn, at);
+            case K_EXTEND -> execExtend(insn, at);
+            case K_LOADSTORE -> execLoadStore(insn, at);
+            case K_LOADSTOREHALF -> execLoadStoreHalf(insn, at);
+            case K_BLOCK -> execBlockTransfer(insn, at);
+            case K_SVC -> execSvc(insn, at);
+            default -> {
+                if (!execBranch(insn, at) && !execMoveWide(insn, at) && !execDataProcessing(insn, at)
+                        && !execMultiply(insn, at) && !execBitField(insn, at) && !execExtend(insn, at)
+                        && !execLoadStore(insn, at) && !execLoadStoreHalf(insn, at)
+                        && !execBlockTransfer(insn, at) && !execSvc(insn, at)) {
+                    throw new CpuException("unsupported ARM instruction 0x" + Long.toHexString(insn)
+                            + " at 0x" + Long.toHexString(at));
+                }
+            }
         }
-        if (execMoveWide(insn, at)) {
-            return;
-        }
-        if (execDataProcessing(insn, at)) {
-            return;
-        }
-        if (execMultiply(insn, at)) {
-            return;
-        }
-        if (execBitField(insn, at)) {
-            return;
-        }
-        if (execExtend(insn, at)) {
-            return;
-        }
-        if (execLoadStore(insn, at)) {
-            return;
-        }
-        if (execLoadStoreHalf(insn, at)) {
-            return;
-        }
-        if (execBlockTransfer(insn, at)) {
-            return;
-        }
-        if (execSvc(insn, at)) {
-            return;
-        }
-        throw new CpuException("unsupported ARM instruction 0x" + Long.toHexString(insn)
-                + " at 0x" + Long.toHexString(at));
     }
 
     private boolean execBranch(long insn, long at) {

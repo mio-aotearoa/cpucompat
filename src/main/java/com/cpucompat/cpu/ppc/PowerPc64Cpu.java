@@ -5,6 +5,7 @@ package com.cpucompat.cpu.ppc;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -21,6 +22,7 @@ public final class PowerPc64Cpu extends AbstractCpu {
     private final boolean littleEndian;
 
     private final long[] r = new long[32];
+    private final InstructionCache insnCache = new InstructionCache();
     private long lr;
     private long ctr;
     private long cr;
@@ -186,7 +188,7 @@ public final class PowerPc64Cpu extends AbstractCpu {
     @Override
     public void step() {
         long at = pc;
-        long insn = littleEndian ? memory.read32(at) : memory.read32BE(at);
+        long insn = littleEndian ? insnCache.fetch32(memory, at) : insnCache.fetch32BE(memory, at);
         pc = at + 4;
         int op = (int) (insn >>> 26);
         boolean rc = (insn & 1) != 0;

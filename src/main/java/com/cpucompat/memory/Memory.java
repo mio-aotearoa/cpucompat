@@ -25,9 +25,12 @@ public final class Memory {
     private long hotExecutablePageNumber = Long.MIN_VALUE;
     private long hotExecutableVersion;
     private long hotNonExecutableWritePage = Long.MIN_VALUE;
+    private static final int NON_EXEC_CACHE_SIZE = 64;
+    private final long[] nonExecutableWritePages = new long[NON_EXEC_CACHE_SIZE];
 
     public Memory() {
         java.util.Arrays.fill(cachedPageNumbers, Long.MIN_VALUE);
+        java.util.Arrays.fill(nonExecutableWritePages, Long.MIN_VALUE);
     }
 
     public static long alignDown(long value) {
@@ -65,6 +68,7 @@ public final class Memory {
         long last = (start + size - 1) >>> PAGE_SHIFT;
         for (long page = first; ; page++) {
             executablePageVersions.putIfAbsent(page, 0L);
+            nonExecutableWritePages[(int) page & (NON_EXEC_CACHE_SIZE - 1)] = Long.MIN_VALUE;
             if (page == hotNonExecutableWritePage) {
                 hotNonExecutableWritePage = Long.MIN_VALUE;
             }
@@ -281,6 +285,11 @@ public final class Memory {
         if (page == hotNonExecutableWritePage) {
             return;
         }
+        int execSlot = (int) page & (NON_EXEC_CACHE_SIZE - 1);
+        if (nonExecutableWritePages[execSlot] == page) {
+            hotNonExecutableWritePage = page;
+            return;
+        }
         Long version = executablePageVersions.get(page);
         if (version != null) {
             flushHotExecutableVersion();
@@ -289,6 +298,7 @@ public final class Memory {
             executablePageVersions.put(page, hotExecutableVersion);
             hotNonExecutableWritePage = Long.MIN_VALUE;
         } else {
+            nonExecutableWritePages[execSlot] = page;
             hotNonExecutableWritePage = page;
         }
     }

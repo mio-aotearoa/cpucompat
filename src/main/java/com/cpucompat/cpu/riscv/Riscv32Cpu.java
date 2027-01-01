@@ -5,6 +5,7 @@ package com.cpucompat.cpu.riscv;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -17,6 +18,7 @@ import com.cpucompat.sys.SyscallHandler;
 public final class Riscv32Cpu extends AbstractCpu {
     private static final long MASK = 0xFFFF_FFFFL;
     private final long[] x = new long[32];
+    private final InstructionCache insnCache = new InstructionCache();
     private final long[] csr = new long[4096];
 
     public Riscv32Cpu(Memory memory, SyscallHandler syscalls) {
@@ -50,7 +52,7 @@ public final class Riscv32Cpu extends AbstractCpu {
     @Override
     public void step() {
         long at = pc;
-        long insn = memory.read32(at);
+        long insn = insnCache.fetch32(memory, at);
         long next = (at + 4) & MASK;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;
