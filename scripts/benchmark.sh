@@ -80,13 +80,23 @@ qemu_system_for() {
     esac
 }
 
+now_ns() {
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -c 'import time; print(time.monotonic_ns())'
+    else
+        # BSD and GNU date both support seconds since the epoch.
+        printf '%s000000000\n' "$(date +%s)"
+    fi
+}
+
 run_timed() {
     local label=$1
     shift
     local start end code out
-    start=$(date +%s%N)
+    # BSD date (used by macOS) does not implement %N.
+    start=$(now_ns)
     out=$("$@" 2>&1) && code=0 || code=$?
-    end=$(date +%s%N)
+    end=$(now_ns)
     local ms=$(( (end - start) / 1000000 ))
     local checksum
     checksum=$(printf '%s\n' "$out" | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+' | head -1 || true)

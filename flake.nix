@@ -38,7 +38,7 @@
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f (import nixpkgs { inherit system; }));
     in
     {
-      packages = forAllSystems (pkgs: {
+      packages = forAllSystems (pkgs: rec {
         cpucompat = pkgs.maven.buildMavenPackage rec {
           pname = "cpucompat";
           version = "0.1.0";
@@ -67,6 +67,8 @@
             mainProgram = "cpucompat";
           };
         };
+
+        default = cpucompat;
 
         riscvTestsSrc = pkgs.runCommand "riscv-tests-src" { } ''
           mkdir -p $out
