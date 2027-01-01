@@ -100,9 +100,9 @@ public final class CpuContext {
         };
         cpu.init(elf.entry(), stackPointer);
 
-        long steps = 0;
-        while (!cpu.halted()) {
-            if (maxSteps > 0 && steps >= maxSteps) {
+        try {
+            long steps = ((com.cpucompat.cpu.AbstractCpu) cpu).run(maxSteps);
+            if (steps < 0) {
                 String message = "cpucompat: instruction limit reached (" + maxSteps
                         + ") at pc 0x" + Long.toHexString(cpu.pc()) + "\n";
                 try {
@@ -113,13 +113,9 @@ public final class CpuContext {
                 }
                 return 124;
             }
-            try {
-                cpu.step();
-            } catch (MemoryFault fault) {
-                throw new CpuException("memory fault at pc 0x" + Long.toHexString(cpu.pc())
-                        + " (" + elf.arch().displayName() + "): " + fault.getMessage(), fault);
-            }
-            steps++;
+        } catch (MemoryFault fault) {
+            throw new CpuException("memory fault at pc 0x" + Long.toHexString(cpu.pc())
+                    + " (" + elf.arch().displayName() + "): " + fault.getMessage(), fault);
         }
         return cpu.exitCode();
     }

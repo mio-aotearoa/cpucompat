@@ -32,6 +32,19 @@ public abstract class AbstractCpu implements Cpu {
         return syscalls.exitCode();
     }
 
+    /** Runs the hot instruction loop on the concrete CPU instance. */
+    public long run(long maxSteps) {
+        long steps = 0;
+        while (!halted()) {
+            if (maxSteps > 0 && steps >= maxSteps) {
+                return -1;
+            }
+            step();
+            steps++;
+        }
+        return steps;
+    }
+
     protected CpuException illegal(long instruction, long at) {
         return new CpuException(String.format("illegal %s instruction 0x%08x at 0x%x",
                 arch().displayName(), instruction & 0xFFFF_FFFFL, at));
