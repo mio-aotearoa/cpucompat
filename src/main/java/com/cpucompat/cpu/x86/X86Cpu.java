@@ -248,6 +248,109 @@ public final class X86Cpu extends AbstractCpu {
         }
     }
 
+    /**
+     * Executes the dense register-only subset without constructing a Decoder or
+     * ModRM object. C compilers emit these forms heavily in tight integer loops.
+     * Returning false keeps every less common encoding on the complete decoder.
+     */
+    private boolean tryFastRegisterInstruction(long at, byte[] cachedBytes) {
+        int p = 0;
+        int localRex = 0;
+        boolean localRexPresent = false;
+        int first = codeByte(at, p, cachedBytes);
+        if (!mode32 && first >= 0x40 && first <= 0x4F) {
+            localRex = first;
+            localRexPresent = true;
+            p++;
+        }
+        int op = codeByte(at, p++, cachedBytes);
+        int width = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
+        if (op >= 0xB8 && op <= 0xBF) {
+            int reg = (op & 7) | ((localRex & 1) != 0 ? 8 : 0);
+            long imm;
+            if (width == 8) {
+                imm = codeLong(at, p, cachedBytes);
+                p += 8;
+            } else {
+                imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
+                p += 4;
+            }
+            boolean oldRex = rexPresent;
+            rexPresent = localRexPresent;
+            writeReg(reg, width, imm);
+            rexPresent = oldRex;
+            pc = at + p;
+            return true;
+        }
+        if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
+                || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
+                || (op >= 0x39 && op <= 0x3B)) {
+            int modrm = codeByte(at, p++, cachedBytes);
+            if ((modrm >>> 6) != 3) return false;
+            int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
+            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
+            boolean oldRex = rexPresent;
+            rexPresent = localRexPresent;
+            if (op == 0x89) {
+                writeReg(rm, width, readReg(reg, width));
+            } else if (op == 0x8B) {
+                writeReg(reg, width, readReg(rm, width));
+            } else {
+                int low = op & 7;
+                int aluOp = op >>> 3;
+                int aluWidth = (low == 0 || low == 2) ? 1 : width;
+                long left = (low == 1 || low == 3) ? readReg(rm, aluWidth) : readReg(reg, aluWidth);
+                long right = (low == 1 || low == 3) ? readReg(reg, aluWidth) : readReg(rm, aluWidth);
+                long result = alu(aluOp, left, right, aluWidth);
+                if (aluOp != 7) {
+                    if (low == 1 || low == 3) writeReg(rm, aluWidth, result);
+                    else writeReg(reg, aluWidth, result);
+                }
+            }
+            rexPresent = oldRex;
+            pc = at + p;
+            return true;
+        }
+        if (op == 0x81 || op == 0x83) {
+            int modrm = codeByte(at, p++, cachedBytes);
+            if ((modrm >>> 6) != 3) return false;
+            int aluOp = (modrm >>> 3) & 7;
+            if (aluOp > 7) return false;
+            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
+            long imm;
+            if (op == 0x83) imm = (byte) codeByte(at, p++, cachedBytes);
+            else if (width == 8) {
+                imm = (int) codeInt(at, p, cachedBytes);
+                p += 4;
+            } else {
+                imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
+                p += 4;
+            }
+            boolean oldRex = rexPresent;
+            rexPresent = localRexPresent;
+            long result = alu(aluOp, readReg(rm, width), imm, width);
+            if (aluOp != 7) writeReg(rm, width, result);
+            rexPresent = oldRex;
+            pc = at + p;
+            return true;
+        }
+        return false;
+    }
+
+    private int codeByte(long at, int offset, byte[] cachedBytes) {
+        return cachedBytes != null ? cachedBytes[offset] & 0xFF : memory.read8(at + offset);
+    }
+
+    private int codeInt(long at, int offset, byte[] cachedBytes) {
+        return codeByte(at, offset, cachedBytes) | codeByte(at, offset + 1, cachedBytes) << 8
+                | codeByte(at, offset + 2, cachedBytes) << 16 | codeByte(at, offset + 3, cachedBytes) << 24;
+    }
+
+    private long codeLong(long at, int offset, byte[] cachedBytes) {
+        return (codeInt(at, offset, cachedBytes) & 0xFFFF_FFFFL)
+                | ((long) codeInt(at, offset + 4, cachedBytes) << 32);
+    }
+
     private long readRM(RM rm, int width, Decoder d) {
         return rm.isReg ? readReg(rm.reg, width) : readMemory(resolveAddress(rm, d), width);
     }
@@ -762,6 +865,7 @@ public final class X86Cpu extends AbstractCpu {
             instructionCacheVersion[cacheSlot] = codeVersion;
             instructionCacheBytes[cacheSlot] = cachedBytes;
         }
+        if (tryFastRegisterInstruction(at, cachedBytes)) return;
         Decoder d = new Decoder(at, cachedBytes);
         boolean opsize16 = false;
 
