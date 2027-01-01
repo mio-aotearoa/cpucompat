@@ -14,7 +14,7 @@ import org.graalvm.options.OptionKey;
 import org.graalvm.options.OptionStability;
 
 /**
- * Truffle language entry point. A source is a static ELF64 executable. One
+ * Truffle language entry point. A source is a static ELF or Mach-O executable. One
  * root call target runs the whole guest program on an interpreter instance.
  */
 @TruffleLanguage.Registration(

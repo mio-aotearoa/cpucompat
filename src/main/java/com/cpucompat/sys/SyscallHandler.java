@@ -41,6 +41,7 @@ public final class SyscallHandler {
     private long brkCurrent;
     private long mmapNext;
     private final boolean address32;
+    private final boolean darwin;
     private boolean halted;
     private int exitCode;
 
@@ -51,6 +52,11 @@ public final class SyscallHandler {
 
     public SyscallHandler(Memory memory, long initialBrk, InputStream in, OutputStream out,
                           OutputStream err, boolean trace, int addressBits) {
+        this(memory, initialBrk, in, out, err, trace, addressBits, false);
+    }
+
+    public SyscallHandler(Memory memory, long initialBrk, InputStream in, OutputStream out,
+                          OutputStream err, boolean trace, int addressBits, boolean darwin) {
         this.memory = memory;
         this.brkStart = Memory.alignUp(Math.max(0, initialBrk));
         this.brkCurrent = brkStart;
@@ -60,6 +66,7 @@ public final class SyscallHandler {
         this.trace = trace;
         this.traceOut = trace ? new PrintStream(err, true) : null;
         this.address32 = addressBits == 32;
+        this.darwin = darwin;
         this.mmapNext = address32 ? MMAP_BASE_32 : MMAP_BASE;
     }
 
@@ -127,7 +134,24 @@ public final class SyscallHandler {
     private static final int OP_EXIT = 7;
     private static final int OP_EXIT_GROUP = 8;
 
-    private static int operation(Arch arch, long number) {
+    private int operation(Arch arch, long number) {
+        // Darwin's x86-64 ABI prefixes syscall numbers with 0x2000000.
+        // arm64 uses the unprefixed BSD numbers.
+        if (darwin && arch == Arch.X86_64 && (number & 0xFFFF_FFFF_FF00_0000L) == 0x2000000L) {
+            number &= 0xFFFFL;
+        }
+        if (darwin) {
+            return switch ((int) number) {
+                case 1 -> OP_EXIT;
+                case 3 -> OP_READ;
+                case 4 -> OP_WRITE;
+                case 6 -> OP_CLOSE;
+                case 17 -> OP_BRK;
+                case 73 -> OP_MUNMAP;
+                case 197 -> OP_MMAP;
+                default -> OP_UNKNOWN;
+            };
+        }
         if (arch == Arch.X86_64) {
             return switch ((int) number) {
                 case 0 -> OP_READ;

@@ -6,7 +6,7 @@ A user-mode instruction-set interpreter for **x86-64**, **x86-32**, **x86-16**,
 **Xtensa LX6/LX7**, **Voyager FDS**, and **AMD RDNA 4** (Wave32 integer subset), implemented in
 Java as a GraalVM Truffle language.
 
-It loads static ELF32/ELF64 executables, builds a Linux-style initial stack,
+It loads static ELF32/ELF64 and thin 64-bit Mach-O executables, builds a Linux-style initial stack,
 runs the guest CPU loop, and handles a small set of Linux system calls.
 No native code from the guest is executed on the host.
 
@@ -133,11 +133,11 @@ also exercises the ARM core.
 
 ## What runs
 
-The guest must be a static ELF executable for one of the supported
+The guest must be a static ELF executable or a thin little-endian 64-bit Mach-O executable for one of the supported
 architectures (or an `X16\0` raw image for x86-16). Inputs are little-endian
 except big-endian PowerPC 32 and PowerPC 64 (`hello-ppc64.elf` is big-endian,
 `hello-ppc64le.elf` is little-endian). The loader rejects dynamic executables
-(`PT_INTERP` or `PT_DYNAMIC`) and non-ELF input, except the `X16\0` raw image
+(`PT_INTERP` or `PT_DYNAMIC`), dynamically linked Mach-O input, and unsupported input, except the `X16\0` raw image
 described below. Both `ET_EXEC` and simple `ET_DYN` images are
 accepted. The initial stack uses native word size (8 bytes for 64-bit guests,
 4 bytes for 32-bit guests, 2 bytes for x86-16) and endianness of the guest. It contains `argc`,
@@ -479,6 +479,7 @@ src/main/java/com/cpucompat/
   Arch.java                 supported ELF machines
   memory/Memory.java        sparse 4 KiB page memory, little-endian access
   elf/ElfLoader.java        static ELF32/ELF64 loader
+  elf/MachOLoader.java      static Mach-O x86-64 and arm64 loader
   sys/SyscallHandler.java   Linux user-mode system calls
   cpu/x86/X86Cpu.java       x86-64 and x86-32 decoder and CPU
   cpu/aarch64/AArch64Cpu.java

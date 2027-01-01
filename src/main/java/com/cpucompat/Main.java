@@ -19,12 +19,12 @@ import org.graalvm.polyglot.PolyglotException;
 import org.graalvm.polyglot.Source;
 import org.graalvm.polyglot.Value;
 
-/** Command line launcher for ELF, raw images, WebAssembly and LLVM bitcode. */
+/** Command line launcher for ELF, Mach-O, raw images, WebAssembly and LLVM bitcode. */
 public final class Main {
     private static final String USAGE = """
             usage: cpucompat [options] <program> [guest arguments...]
 
-            Runs a static ELF or raw image for x86-64, x86-32, x86-16, AArch64, ARMv7,
+            Runs a static ELF or Mach-O binary, or a raw image, for x86-64, x86-32, x86-16, AArch64, ARMv7,
             RISC-V 64, RISC-V 32, RISC-V 128, PowerPC 32, PowerPC 64, Xtensa,
             RDNA 4, FDS or pi32v2, a WebAssembly module with GraalWasm, or an
             LLVM bitcode file with Sulong.

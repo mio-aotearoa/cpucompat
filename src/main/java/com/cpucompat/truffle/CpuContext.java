@@ -21,6 +21,7 @@ import com.cpucompat.cpu.x86.X86_16Cpu;
 import com.cpucompat.cpu.xtensa.XtensaCpu;
 import com.cpucompat.elf.ElfLoader;
 import com.cpucompat.elf.LoadedElf;
+import com.cpucompat.elf.MachOLoader;
 import com.cpucompat.elf.RawImageLoader;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
@@ -56,6 +57,8 @@ public final class CpuContext {
             RawImageLoader.RawImage loaded = RawImageLoader.loadFds(image, memory);
             elf = new LoadedElf(Arch.FDS, loaded.entry(), 0, loaded.loadAddress(),
                     loaded.loadAddress() + loaded.size(), java.util.List.of());
+        } else if (MachOLoader.isMachO(image)) {
+            elf = MachOLoader.load(image, memory);
         } else {
             elf = ElfLoader.load(image, memory);
         }
@@ -77,7 +80,7 @@ public final class CpuContext {
                 elf.arch().littleEndian(), environment);
 
         SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
-                env.err(), trace, addressBits);
+                env.err(), trace, addressBits, elf.darwin());
         Cpu cpu = switch (elf.arch()) {
             case X86_64 -> new X86Cpu(memory, syscalls, false);
             case X86_32 -> new X86Cpu(memory, syscalls, true);
