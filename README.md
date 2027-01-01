@@ -430,6 +430,20 @@ Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 `BENCH_ITERATIONS` controls the CoreMark iteration count and defaults to 2000.
 CoreMark's official reporting rules require a run of at least ten seconds.
 
+The shell benchmark starts a new JVM for each warm-up and measured run. To warm
+Truffle and Graal in one JVM, build the shaded jar and use `BenchmarkMain`:
+
+```sh
+nix build .#default -o target/cpucompat-result
+java -cp target/cpucompat-result/share/java/cpucompat.jar \
+  com.cpucompat.BenchmarkMain --warmup 2 --runs 3 --max-steps 0 \
+  target/bench/bench-rosetta-2000
+```
+
+`BenchmarkMain` prints a timing for every warm-up and measured execution. The
+measured timings include guest startup and context creation after the JVM has
+already warmed the Truffle execution paths.
+
 ## System calls
 
 The same operations are exposed under each architecture's Linux system call
