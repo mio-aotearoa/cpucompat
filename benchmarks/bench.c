@@ -97,9 +97,9 @@ static void sys_exit(long code) {
 #error unsupported benchmark architecture
 #endif
 
-#define SIEVE_SIZE 4096
-#define MATRIX_SIZE 24
-#define REPEATS 12
+#define SIEVE_SIZE 16384
+#define MATRIX_SIZE 48
+#define REPEATS 64
 
 static unsigned char sieve[SIEVE_SIZE];
 static unsigned int matrix_a[MATRIX_SIZE][MATRIX_SIZE];

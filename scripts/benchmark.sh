@@ -103,15 +103,40 @@ now_ns() {
 run_timed() {
     local label=$1
     shift
-    local start end code out
-    # BSD date (used by macOS) does not implement %N.
-    start=$(now_ns)
-    out=$("$@" 2>&1) && code=0 || code=$?
-    end=$(now_ns)
-    local ms=$(( (end - start) / 1000000 ))
-    local checksum
-    checksum=$(printf '%s\n' "$out" | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+' | head -1 || true)
-    printf '%-28s %8d ms  exit=%-3d %s\n' "$label" "$ms" "$code" "$checksum"
+    local warmups=${BENCH_WARMUP:-2}
+    local runs=${BENCH_RUNS:-5}
+    local i start end code out checksum expected=""
+    local -a timings=()
+    for ((i = 0; i < warmups; i++)); do
+        if ! "$@" >/dev/null 2>&1; then
+            printf '%-28s warm-up failed\n' "$label"
+            return 1
+        fi
+    done
+    for ((i = 0; i < runs; i++)); do
+        # BSD date (used by macOS) does not implement %N.
+        start=$(now_ns)
+        out=$("$@" 2>&1) && code=0 || code=$?
+        end=$(now_ns)
+        if [ "$code" -ne 0 ]; then
+            printf '%-28s run failed exit=%d\n' "$label" "$code"
+            return 1
+        fi
+        checksum=$(printf '%s\n' "$out" | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+' | head -1 || true)
+        if [ -z "$checksum" ] || { [ -n "$expected" ] && [ "$checksum" != "$expected" ]; }; then
+            printf '%-28s checksum mismatch\n' "$label"
+            return 1
+        fi
+        expected=${expected:-$checksum}
+        timings+=("$(( (end - start) / 1000000 ))")
+    done
+    local sorted median min max
+    sorted=$(printf '%s\n' "${timings[@]}" | sort -n)
+    median=$(printf '%s\n' "$sorted" | sed -n "$(( (runs + 1) / 2 ))p")
+    min=$(printf '%s\n' "$sorted" | head -1)
+    max=$(printf '%s\n' "$sorted" | tail -1)
+    printf '%-28s median=%4d ms  min=%4d max=%4d runs=%d  %s\n' \
+        "$label" "$median" "$min" "$max" "$runs" "$expected"
 }
 
 make_initramfs() {

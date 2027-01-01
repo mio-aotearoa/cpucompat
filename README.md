@@ -399,8 +399,8 @@ dynamic tests.
 
 ## Benchmark
 
-`benchmarks/bench.c` is a freestanding integer benchmark with a sieve, matrix
-multiply and CRC32. `scripts/benchmark.sh` builds it for all seven guest
+`benchmarks/bench.c` is a freestanding integer benchmark with a larger sieve, matrix
+multiply and CRC32 workload. `scripts/benchmark.sh` builds it for all seven guest
 architectures with Zig and compares `cpucompat` with QEMU user mode. It also
 runs a QEMU full-system x86-64 Linux guest when a kernel is available. On this
 machine the host kernel is used through `/run/booted-system/kernel`; set
@@ -410,12 +410,15 @@ machine the host kernel is used through `/run/booted-system/kernel`; set
 ZIG=/path/to/zig scripts/benchmark.sh
 ```
 
-All builds print the same checksum. For example, with QEMU in `PATH`:
+Each command is warmed up twice and measured five times by default. The output
+reports the median, minimum and maximum measured times, and every run must
+produce the same checksum. Set `BENCH_WARMUP` and `BENCH_RUNS` to change those
+counts. For example, with QEMU in `PATH`:
 
 ```
-cpucompat                        1028 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
-qemu-x86_64 (user)                 20 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
-qemu-system-x86_64 (linux)       3000 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
+cpucompat                   median=1028 ms  min=1019 max=1041 runs=5  bench checksum=3173017216 0xbd206680
+qemu-x86_64 (user)          median=  20 ms  min=  19 max=  22 runs=5  bench checksum=3173017216 0xbd206680
+qemu-system-x86_64 (linux)  median=3000 ms  min=2981 max=3024 runs=5  bench checksum=3173017216 0xbd206680
 ```
 
 On Apple Silicon macOS, the script also builds a Darwin Mach-O benchmark and
