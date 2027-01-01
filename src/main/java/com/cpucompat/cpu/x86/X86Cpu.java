@@ -44,6 +44,7 @@ public final class X86Cpu extends AbstractCpu {
     private int rex;
     private boolean rexPresent;
     private boolean addr32;
+    private final Decoder decoder = new Decoder();
 
     public X86Cpu(Memory memory, SyscallHandler syscalls) {
         this(memory, syscalls, false);
@@ -80,10 +81,13 @@ public final class X86Cpu extends AbstractCpu {
 
     private final class Decoder {
         long pos;
-        private final long start;
-        private final byte[] cachedBytes;
+        private long start;
+        private byte[] cachedBytes;
 
-        Decoder(long start, byte[] cachedBytes) {
+        Decoder() {
+        }
+
+        void reset(long start, byte[] cachedBytes) {
             this.pos = start;
             this.start = start;
             this.cachedBytes = cachedBytes;
@@ -873,7 +877,8 @@ public final class X86Cpu extends AbstractCpu {
             instructionCacheBytes[cacheSlot] = cachedBytes;
         }
         if (tryFastRegisterInstruction(at, cachedBytes)) return;
-        Decoder d = new Decoder(at, cachedBytes);
+        Decoder d = decoder;
+        d.reset(at, cachedBytes);
         boolean opsize16 = false;
 
         // Prefixes. A legacy prefix after REX cancels that REX.
