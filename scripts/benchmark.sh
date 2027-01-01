@@ -7,14 +7,15 @@ set -euo pipefail
 ZIG=${ZIG:-zig}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
-ARCHS=${ARCHS:-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
+ARCHS=${ARCHS-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
 SRC="$ROOT/benchmarks/bench.c"
 mkdir -p "$OUT"
 
 if [ "${BENCH_ROSETTA:-1}" != 0 ] && [ "$(uname -s)" = Darwin ] \
         && [ "$(uname -m)" = arm64 ] && command -v arch >/dev/null 2>&1; then
     rosetta="$OUT/bench-rosetta-x86_64"
-    cc -arch x86_64 -O2 -fno-pie -Wl,-no_pie -Wl,-e,_main \
+    cc -arch x86_64 -O2 -fno-builtin -fno-stack-protector -fno-pie \
+        -fno-vectorize -fno-slp-vectorize -Wl,-static -Wl,-e,_main \
         -nostdlib "$SRC" -o "$rosetta"
     run_rosetta=1
 else
@@ -178,5 +179,8 @@ for arch in $ARCHS; do
 done
 
 if [ "$run_rosetta" = 1 ]; then
+    if [ "${BENCH_CPUCOMPAT:-1}" != 0 ]; then
+        run_timed "cpucompat (Darwin)" "${CPUCOMPAT_CMD[@]}" "$rosetta"
+    fi
     run_timed "Rosetta 2 (x86-64)" arch -x86_64 "$rosetta"
 fi

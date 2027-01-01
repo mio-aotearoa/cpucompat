@@ -17,6 +17,7 @@ public final class MachOLoader {
     private static final int CPU_TYPE_ARM64 = 0x0100000C;
     private static final int MH_EXECUTE = 2;
     private static final int LC_SEGMENT_64 = 0x19;
+    private static final int LC_UNIXTHREAD = 0x5;
     private static final int LC_MAIN = 0x80000028;
     private static final int LC_LOAD_DYLIB = 0xC;
     private static final int LC_LOAD_WEAK_DYLIB = 0x80000018;
@@ -56,6 +57,7 @@ public final class MachOLoader {
         }
         List<Segment> segments = new ArrayList<>();
         long entryOffset = -1;
+        long threadEntry = -1;
         int cursor = 32;
         for (int i = 0; i < commandCount; i++) {
             if (cursor > image.length - 8) {
@@ -88,13 +90,19 @@ public final class MachOLoader {
                     throw new ElfException("truncated Mach-O entry command");
                 }
                 entryOffset = buf.getLong(cursor + 8);
+            } else if (command == LC_UNIXTHREAD) {
+                if (size >= 152 && arch == Arch.X86_64) {
+                    threadEntry = buf.getLong(cursor + 144);
+                } else if (size >= 272 && arch == Arch.AARCH64) {
+                    threadEntry = buf.getLong(cursor + 264);
+                }
             } else if (command == LC_LOAD_DYLIB || command == LC_LOAD_WEAK_DYLIB
                     || command == LC_REEXPORT_DYLIB || command == LC_LOAD_DYLINKER) {
                 throw new ElfException("dynamic Mach-O executables are not supported");
             }
             cursor += size;
         }
-        if (segments.isEmpty() || entryOffset < 0) {
+        if (segments.isEmpty() || (entryOffset < 0 && threadEntry < 0)) {
             throw new ElfException("Mach-O has no loadable segments or entry point");
         }
         long entry = -1;
@@ -102,6 +110,9 @@ public final class MachOLoader {
         long imageEnd = 0;
         List<LoadedElf.Segment> loaded = new ArrayList<>();
         for (Segment segment : segments) {
+            if (segment.vmAddress == 0 && segment.fileSize == 0) {
+                continue;
+            }
             memory.mapRegion(segment.vmAddress, segment.vmSize);
             if (segment.fileSize > 0) {
                 memory.writeBytes(segment.vmAddress, image, (int) segment.fileOffset, (int) segment.fileSize);
@@ -113,6 +124,9 @@ public final class MachOLoader {
                     segment.protections, true));
             imageStart = Math.min(imageStart, segment.vmAddress);
             imageEnd = Math.max(imageEnd, segment.vmAddress + segment.vmSize);
+        }
+        if (entry < 0) {
+            entry = threadEntry;
         }
         if (entry < 0) {
             throw new ElfException("Mach-O entry point is not in a loadable segment");
