@@ -410,7 +410,7 @@ public final class X86Cpu extends AbstractCpu {
                 return true;
             }
         }
-        if (op == 0x63 || op == 0x84 || op == 0x85) {
+        if ((op == 0x63 && !mode32) || op == 0x84 || op == 0x85) {
             int modrm = codeByte(at, p++, cachedBytes);
             if ((modrm >>> 6) != 3) return false;
             int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
