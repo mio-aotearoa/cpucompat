@@ -286,7 +286,6 @@ public final class X86Cpu extends AbstractCpu {
                 imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
                 p += 4;
             }
-            rexPresent = localRexPresent;
             writeReg(reg, width, imm);
             pc = at + p;
             return true;
@@ -386,7 +385,7 @@ public final class X86Cpu extends AbstractCpu {
                 if ((modrm >>> 6) != 3) return false;
                 int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
                 int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-                rexPresent = localRexPresent;
+                if (op2 == 0xB6 || op2 == 0xBE) rexPresent = localRexPresent;
                 int extWidth = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
                 if (op2 == 0xAF) {
                     writeReg(reg, extWidth, imulTwo(readReg(reg, extWidth), readReg(rm, extWidth), extWidth));
@@ -409,7 +408,7 @@ public final class X86Cpu extends AbstractCpu {
             if ((modrm >>> 6) != 3) return false;
             int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
             int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            rexPresent = localRexPresent;
+            if (op == 0x84) rexPresent = localRexPresent;
             if (op == 0x63) {
                 long value = (int) readReg(rm, 4);
                 writeReg(reg, (!mode32 && (localRex & 8) != 0) ? 8 : 4, value);
@@ -448,7 +447,7 @@ public final class X86Cpu extends AbstractCpu {
             if ((modrm >>> 6) != 3) return false;
             int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
             int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            rexPresent = localRexPresent;
+            if ((op & 1) == 0) rexPresent = localRexPresent;
             if (op == 0x89) {
                 writeReg(rm, width, readReg(reg, width));
             } else if (op == 0x8B) {
@@ -484,7 +483,6 @@ public final class X86Cpu extends AbstractCpu {
                 imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
                 p += 4;
             }
-            rexPresent = localRexPresent;
             long result = alu(aluOp, readReg(rm, width), imm, width);
             if (aluOp != 7) writeReg(rm, width, result);
             pc = at + p;
