@@ -274,9 +274,9 @@ public final class Memory {
             hotExecutableVersion++;
             return;
         }
-        flushHotExecutableVersion();
         Long version = executablePageVersions.get(page);
         if (version != null) {
+            flushHotExecutableVersion();
             hotExecutablePageNumber = page;
             hotExecutableVersion = version + 1;
             executablePageVersions.put(page, hotExecutableVersion);
