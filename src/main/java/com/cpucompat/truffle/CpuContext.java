@@ -43,6 +43,10 @@ public final class CpuContext {
     }
 
     public int runProgram(byte[] image) {
+        return runProgram(image, null);
+    }
+
+    public int runProgram(byte[] image, CpuBlockNode block) {
         Memory memory = new Memory();
         LoadedElf elf;
         if (RawImageLoader.isX86_16(image)) {
@@ -106,7 +110,9 @@ public final class CpuContext {
         cpu.init(elf.entry(), stackPointer);
 
         try {
-            long steps = ((com.cpucompat.cpu.AbstractCpu) cpu).run(maxSteps);
+            long steps = block == null
+                    ? ((com.cpucompat.cpu.AbstractCpu) cpu).run(maxSteps)
+                    : runBlocks((com.cpucompat.cpu.AbstractCpu) cpu, block, maxSteps);
             if (steps < 0) {
                 String message = "cpucompat: instruction limit reached (" + maxSteps
                         + ") at pc 0x" + Long.toHexString(cpu.pc()) + "\n";
@@ -123,6 +129,17 @@ public final class CpuContext {
                     + " (" + elf.arch().displayName() + "): " + fault.getMessage(), fault);
         }
         return cpu.exitCode();
+    }
+
+    private long runBlocks(com.cpucompat.cpu.AbstractCpu cpu, CpuBlockNode block, long maxSteps) {
+        long steps = 0;
+        while (!cpu.halted()) {
+            if (maxSteps > 0 && steps >= maxSteps) return -1;
+            long remaining = maxSteps > 0 ? maxSteps - steps : 8;
+            long completed = block.execute(cpu, remaining);
+            steps += completed;
+        }
+        return steps;
     }
 
     private long buildInitialStack(Memory memory, long stackTop, long entry, int addressBits,
