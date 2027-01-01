@@ -8,6 +8,7 @@ import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.HostCompilerDirectives;
 import java.math.BigInteger;
 
 /**
@@ -971,9 +972,10 @@ public final class X86Cpu extends AbstractCpu {
         e.nextPc = d.pos;
     }
 
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     private void executeDecoded(Decoded e) {
         rexPresent = e.rexPresentByte;
-        switch (e.kind) {
+        switch (HostCompilerDirectives.markThreadedSwitch(e.kind)) {
             case K_NOP -> pc = e.nextPc;
             case K_MOV_RM_R -> {
                 int width = e.width;
@@ -1963,6 +1965,7 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public long run(long maxSteps) {
         long steps = 0;
         Block lastBlock = null;
@@ -2031,6 +2034,7 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
         long at = mode32 ? pc & MASK32 : pc;
         long codeVersion = memory.codeVersion(at);

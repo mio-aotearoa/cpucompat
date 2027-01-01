@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.cpu.fds;
 
+import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
@@ -122,6 +123,7 @@ public final class FdsCpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
         int wordPc = (int) (pc >>> 1) & 0x0FFF;
         int instruction = readWord(wordPc);

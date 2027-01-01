@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.cpu.pi32v2;
 
+import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.memory.Memory;
@@ -156,6 +157,7 @@ public final class Pi32V2Cpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
         long at = pc & 0xFFFF_FFFFL;
         int w0 = memory.read16(at);

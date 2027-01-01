@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.cpu.riscv;
 
+import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
@@ -50,6 +51,7 @@ public final class Riscv32Cpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
         long at = pc;
         long insn = insnCache.fetch32(memory, at);

@@ -447,7 +447,7 @@ already warmed the Truffle execution paths.
 `scripts/benchmark-report.py` builds CoreMark, runs every ELF architecture with
 `BenchmarkMain`, and compares x86-64 Mach-O execution under Rosetta 2 on Apple
 Silicon macOS. It writes a Markdown table to `benchmarks/RESULTS.md`. Use
-`BENCH_ITERATIONS` (default 200), `BENCH_WARMUP` (default 2), and `BENCH_RUNS`
+`BENCH_ITERATIONS` (default 200), `BENCH_WARMUP` (default 3), and `BENCH_RUNS`
 (default 3) to change the run counts. Add `--commit` to commit the updated
 report automatically.
 
@@ -495,8 +495,10 @@ are the sparse page memory, ELF loader, system call layer, and Truffle wrapper.
 This build uses Truffle API `25.0.1`. It is a real Truffle language embeddable
 through the Polyglot API, but guest instructions are decoded in a Java loop
 rather than as individually specialized Truffle AST nodes. On a GraalVM JDK the
-host loop can run under the Graal JIT; this repository does not generate native
-images or claim per-instruction partial evaluation.
+host loop can run under the Graal JIT. The hot x86 and PowerPC dispatch loops use
+GraalVM `BytecodeInterpreterSwitch` host hints; x86 also uses the threaded-switch
+hint and cached decoded blocks. This repository does not generate native images
+or claim per-instruction partial evaluation.
 
 ### Relationship to GraalVM's LLVM runtime (Sulong)
 

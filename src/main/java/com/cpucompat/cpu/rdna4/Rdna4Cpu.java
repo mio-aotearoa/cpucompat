@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.cpu.rdna4;
 
+import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
@@ -307,6 +308,7 @@ public final class Rdna4Cpu extends AbstractCpu {
     }
 
     @Override
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
         long at = pc;
         int w0 = (int) memory.read32(at);

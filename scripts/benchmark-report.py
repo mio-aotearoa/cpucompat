@@ -311,7 +311,7 @@ def main() -> int:
     )
     parser.add_argument(
         "--warmup", type=int,
-        default=int(os.environ.get("BENCH_WARMUP", "2")),
+        default=int(os.environ.get("BENCH_WARMUP", "3")),
     )
     parser.add_argument(
         "--runs", type=int,
