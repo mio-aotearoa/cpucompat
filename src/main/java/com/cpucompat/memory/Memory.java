@@ -16,6 +16,15 @@ public final class Memory {
     public static final long PAGE_MASK = PAGE_SIZE - 1;
 
     private final Map<Long, byte[]> pages = new HashMap<>();
+    private static final int PAGE_CACHE_SIZE = 1024;
+    private final long[] cachedPageNumbers = new long[PAGE_CACHE_SIZE];
+    private final byte[][] cachedPages = new byte[PAGE_CACHE_SIZE][];
+    private long hotPageNumber = Long.MIN_VALUE;
+    private byte[] hotPage;
+
+    public Memory() {
+        java.util.Arrays.fill(cachedPageNumbers, Long.MIN_VALUE);
+    }
 
     public static long alignDown(long value) {
         return value & ~PAGE_MASK;
@@ -47,10 +56,24 @@ public final class Memory {
     }
 
     private byte[] page(long address, boolean write, int size) {
-        byte[] page = pages.get(address >>> PAGE_SHIFT);
+        long pageNumber = address >>> PAGE_SHIFT;
+        if (pageNumber == hotPageNumber) {
+            return hotPage;
+        }
+        int slot = (int) pageNumber & (PAGE_CACHE_SIZE - 1);
+        byte[] page = cachedPageNumbers[slot] == pageNumber ? cachedPages[slot] : null;
+        if (page == null) {
+            page = pages.get(pageNumber);
+            if (page != null) {
+                cachedPageNumbers[slot] = pageNumber;
+                cachedPages[slot] = page;
+            }
+        }
         if (page == null) {
             throw new MemoryFault(address, write, size);
         }
+        hotPageNumber = pageNumber;
+        hotPage = page;
         return page;
     }
 
