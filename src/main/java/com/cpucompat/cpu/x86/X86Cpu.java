@@ -132,19 +132,26 @@ public final class X86Cpu extends AbstractCpu {
         boolean ripRelative;
     }
 
-    private record ModRM(int reg, RM rm) {
+    private static final class ModRM {
+        int reg;
+        final RM rm = new RM();
     }
+
+    private final ModRM decodedModRM = new ModRM();
 
     private ModRM decodeModRM(Decoder d, int rexBits) {
         int m = d.u8();
         int mod = m >>> 6;
         int reg = ((m >>> 3) & 7) | ((rexBits & 4) != 0 ? 8 : 0);
         int rmLow = m & 7;
-        RM rm = new RM();
+        RM rm = decodedModRM.rm;
+        rm.isReg = false;
+        rm.ripRelative = false;
+        decodedModRM.reg = reg;
         if (mod == 3) {
             rm.isReg = true;
             rm.reg = rmLow | ((rexBits & 1) != 0 ? 8 : 0);
-            return new ModRM(reg, rm);
+            return decodedModRM;
         }
         rm.isReg = false;
         int rexB = (rexBits & 1) != 0 ? 8 : 0;
@@ -177,11 +184,11 @@ public final class X86Cpu extends AbstractCpu {
         } else if (mod == 0 && rmLow == 5) {
             if (mode32) {
                 rm.address = d.u32() & MASK32;
-                return new ModRM(reg, rm);
+                return decodedModRM;
             }
             rm.ripRelative = true;
             rm.address = (int) d.u32();
-            return new ModRM(reg, rm);
+            return decodedModRM;
         } else {
             addr = regs[rmLow | rexB];
             if (mod == 1) {
@@ -194,7 +201,7 @@ public final class X86Cpu extends AbstractCpu {
             addr &= MASK32;
         }
         rm.address = addr;
-        return new ModRM(reg, rm);
+        return decodedModRM;
     }
 
     private long resolveAddress(RM rm, Decoder d) {
