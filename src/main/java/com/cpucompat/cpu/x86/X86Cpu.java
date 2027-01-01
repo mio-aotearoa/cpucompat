@@ -39,6 +39,8 @@ public final class X86Cpu extends AbstractCpu {
     private boolean zf;
     private boolean sf;
     private boolean of;
+    private long parityResult;
+    private boolean parityValid;
 
     // Per-instruction decoding state used by register helpers.
     private int rex;
@@ -51,6 +53,46 @@ public final class X86Cpu extends AbstractCpu {
     // executable page is written.
     private static final int DECODE_CACHE_SIZE = 16384;
     private final Decoded[] decodeCache = new Decoded[DECODE_CACHE_SIZE];
+    private static final int BLOCK_CACHE_SIZE = 4096;
+    private static final int MAX_BLOCK_SIZE = 32;
+    private final Block[] blockCache = new Block[BLOCK_CACHE_SIZE];
+
+    private static final class Block {
+        long start;
+        long version;
+        Decoded[] instructions = new Decoded[MAX_BLOCK_SIZE];
+        int count;
+        boolean fallback;
+        Block next1;
+        long nextPc1;
+        long nextGen1;
+        Block next2;
+        long nextPc2;
+        long nextGen2;
+
+        Block lookupSuccessor(long pc, long gen) {
+            if (next1 != null && nextPc1 == pc && nextGen1 == gen && next1.start == pc) return next1;
+            if (next2 != null && nextPc2 == pc && nextGen2 == gen && next2.start == pc) return next2;
+            return null;
+        }
+
+        void recordSuccessor(long pc, Block block, long gen) {
+            if (next1 != null && nextPc1 == pc && nextGen1 == gen) {
+                next1 = block;
+                return;
+            }
+            if (next2 != null && nextPc2 == pc && nextGen2 == gen) {
+                next2 = block;
+                return;
+            }
+            next2 = next1;
+            nextPc2 = nextPc1;
+            nextGen2 = nextGen1;
+            next1 = block;
+            nextPc1 = pc;
+            nextGen1 = gen;
+        }
+    }
 
     private static final int K_FALLBACK = 0;
     private static final int K_NOP = 1;
@@ -121,13 +163,15 @@ public final class X86Cpu extends AbstractCpu {
         int base;
         int index;
         int scale;
-        int disp;
+        long disp;
+        long addrMask;
         boolean hasMem;
         boolean hasBase;
         boolean hasIndex;
         boolean ripRelative;
         boolean addr32;
         boolean rexPresentByte;
+        boolean writesMemory;
     }
 
     public X86Cpu(Memory memory, SyscallHandler syscalls) {
@@ -152,6 +196,8 @@ public final class X86Cpu extends AbstractCpu {
         pc = mode32 ? entry & MASK32 : entry;
         regs[RSP] = mode32 ? stackPointer & MASK32 : stackPointer;
         cf = pf = af = zf = sf = of = false;
+        parityResult = 0;
+        parityValid = true;
     }
 
     @Override
@@ -301,26 +347,45 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     private long readReg(int reg, int width) {
-        if (width == 1 && !rexPresent && reg >= 4 && reg <= 7) {
-            return (regs[reg - 4] >>> 8) & 0xFF;
+        int index = reg & 15;
+        long value = regs[index];
+        if (width == 4) return value & MASK32;
+        if (width == 8) return value;
+        if (width == 2) return value & 0xFFFFL;
+        if (width == 1) {
+            if (!rexPresent && reg >= 4 && reg <= 7) {
+                return (regs[(reg - 4) & 15] >>> 8) & 0xFF;
+            }
+            return value & 0xFFL;
         }
-        return regs[reg] & widthMask(width);
+        return value & widthMask(width);
     }
 
     private void writeReg(int reg, int width, long value) {
-        long mask = widthMask(width);
-        value &= mask;
-        if (width == 1 && !rexPresent && reg >= 4 && reg <= 7) {
-            int base = reg - 4;
-            regs[base] = (regs[base] & ~0xFF00L) | (value << 8);
+        int index = reg & 15;
+        if (width == 4) {
+            regs[index] = value & MASK32; // 32-bit writes clear the upper half
             return;
         }
-        switch (width) {
-            case 1 -> regs[reg] = (regs[reg] & ~0xFFL) | value;
-            case 2 -> regs[reg] = (regs[reg] & ~0xFFFFL) | value;
-            case 4 -> regs[reg] = value; // 32-bit writes clear the upper half
-            default -> regs[reg] = value;
+        if (width == 8) {
+            regs[index] = value;
+            return;
         }
+        if (width == 2) {
+            regs[index] = (regs[index] & ~0xFFFFL) | (value & 0xFFFFL);
+            return;
+        }
+        if (width == 1) {
+            if (!rexPresent && reg >= 4 && reg <= 7) {
+                int base = (reg - 4) & 15;
+                regs[base] = (regs[base] & ~0xFF00L) | ((value & 0xFFL) << 8);
+            } else {
+                regs[index] = (regs[index] & ~0xFFL) | (value & 0xFFL);
+            }
+            return;
+        }
+        long mask = widthMask(width);
+        regs[index] = value & mask;
     }
 
     private long readMemory(long address, int width) {
@@ -405,16 +470,14 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     private long resolveDecodedAddress(Decoded e) {
-        long address;
+        long address = e.disp;
         if (e.ripRelative) {
-            address = e.nextPc + e.disp;
+            address += e.nextPc;
         } else {
-            address = e.disp;
-            if (e.hasBase) address += regs[e.base];
-            if (e.hasIndex) address += regs[e.index] << e.scale;
+            if (e.hasBase) address += regs[e.base & 15];
+            if (e.hasIndex) address += regs[e.index & 15] << e.scale;
         }
-        if (e.addr32) address &= MASK32;
-        return address;
+        return address & e.addrMask;
     }
 
     private long readOperand(Decoded e, int width) {
@@ -477,6 +540,7 @@ public final class X86Cpu extends AbstractCpu {
         e.width = opsize;
         e.rexPresentByte = rexPres;
         e.addr32 = addr32Local || mode32;
+        e.addrMask = e.addr32 ? MASK32 : -1L;
 
         if (mode32 && op >= 0x40 && op <= 0x4F) {
             e.kind = K_INCDEC;
@@ -912,32 +976,131 @@ public final class X86Cpu extends AbstractCpu {
         switch (e.kind) {
             case K_NOP -> pc = e.nextPc;
             case K_MOV_RM_R -> {
-                writeOperand(e, e.width, readReg(e.reg, e.width));
+                int width = e.width;
+                if (width == 4) {
+                    if (!e.hasMem) {
+                        regs[e.rmReg & 15] = regs[e.reg & 15] & MASK32;
+                    } else {
+                        writeMemory(resolveDecodedAddress(e), 4, regs[e.reg & 15]);
+                    }
+                } else if (width == 8) {
+                    if (!e.hasMem) {
+                        regs[e.rmReg & 15] = regs[e.reg & 15];
+                    } else {
+                        writeMemory(resolveDecodedAddress(e), 8, regs[e.reg & 15]);
+                    }
+                } else {
+                    writeOperand(e, width, readReg(e.reg, width));
+                }
                 pc = e.nextPc;
             }
             case K_MOV_R_RM -> {
-                writeReg(e.reg, e.width, readOperand(e, e.width));
+                int width = e.width;
+                if (width == 4) {
+                    if (!e.hasMem) {
+                        regs[e.reg & 15] = regs[e.rmReg & 15] & MASK32;
+                    } else {
+                        regs[e.reg & 15] = readMemory(resolveDecodedAddress(e), 4);
+                    }
+                } else if (width == 8) {
+                    if (!e.hasMem) {
+                        regs[e.reg & 15] = regs[e.rmReg & 15];
+                    } else {
+                        regs[e.reg & 15] = readMemory(resolveDecodedAddress(e), 8);
+                    }
+                } else {
+                    writeReg(e.reg, width, readOperand(e, width));
+                }
                 pc = e.nextPc;
             }
             case K_ALU_RM_R -> {
                 int width = e.width;
-                long left = readOperand(e, width);
-                long result = alu(e.aluOp, left, readReg(e.reg, width), width);
-                if (e.aluOp != 7) writeOperand(e, width, result);
+                long result;
+                if (width == 4) {
+                    int rm = e.rmReg & 15;
+                    long right = regs[e.reg & 15] & MASK32;
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, regs[rm] & MASK32, right, 4);
+                        if (e.aluOp != 7) regs[rm] = result;
+                    } else {
+                        long address = resolveDecodedAddress(e);
+                        result = alu(e.aluOp, readMemory(address, 4), right, 4);
+                        if (e.aluOp != 7) writeMemory(address, 4, result);
+                    }
+                } else if (width == 8) {
+                    int rm = e.rmReg & 15;
+                    long right = regs[e.reg & 15];
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, regs[rm], right, 8);
+                        if (e.aluOp != 7) regs[rm] = result;
+                    } else {
+                        long address = resolveDecodedAddress(e);
+                        result = alu(e.aluOp, readMemory(address, 8), right, 8);
+                        if (e.aluOp != 7) writeMemory(address, 8, result);
+                    }
+                } else {
+                    long left = readOperand(e, width);
+                    result = alu(e.aluOp, left, readReg(e.reg, width), width);
+                    if (e.aluOp != 7) writeOperand(e, width, result);
+                }
                 pc = e.nextPc;
             }
             case K_ALU_R_RM -> {
                 int width = e.width;
-                long right = readOperand(e, width);
-                long result = alu(e.aluOp, readReg(e.reg, width), right, width);
-                if (e.aluOp != 7) writeReg(e.reg, width, result);
+                long result;
+                if (width == 4) {
+                    int reg = e.reg & 15;
+                    long left = regs[reg] & MASK32;
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, left, regs[e.rmReg & 15] & MASK32, 4);
+                    } else {
+                        result = alu(e.aluOp, left, readMemory(resolveDecodedAddress(e), 4), 4);
+                    }
+                    if (e.aluOp != 7) regs[reg] = result;
+                } else if (width == 8) {
+                    int reg = e.reg & 15;
+                    long left = regs[reg];
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, left, regs[e.rmReg & 15], 8);
+                    } else {
+                        result = alu(e.aluOp, left, readMemory(resolveDecodedAddress(e), 8), 8);
+                    }
+                    if (e.aluOp != 7) regs[reg] = result;
+                } else {
+                    long right = readOperand(e, width);
+                    result = alu(e.aluOp, readReg(e.reg, width), right, width);
+                    if (e.aluOp != 7) writeReg(e.reg, width, result);
+                }
                 pc = e.nextPc;
             }
             case K_ALU_R_IMM -> {
                 int width = e.width;
-                long left = readOperand(e, width);
-                long result = alu(e.aluOp, left, e.imm, width);
-                if (e.aluOp != 7) writeOperand(e, width, result);
+                long result;
+                if (width == 4) {
+                    int rm = e.rmReg & 15;
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, regs[rm] & MASK32, e.imm, 4);
+                        if (e.aluOp != 7) regs[rm] = result;
+                    } else {
+                        long address = resolveDecodedAddress(e);
+                        result = alu(e.aluOp, readMemory(address, 4), e.imm, 4);
+                        if (e.aluOp != 7) writeMemory(address, 4, result);
+                    }
+                } else if (width == 8) {
+                    int rm = e.rmReg & 15;
+                    if (!e.hasMem) {
+                        result = alu(e.aluOp, regs[rm], e.imm, 8);
+                        if (e.aluOp != 7) regs[rm] = result;
+                    } else {
+                        long address = resolveDecodedAddress(e);
+                        result = alu(e.aluOp, readMemory(address, 8), e.imm, 8);
+                        if (e.aluOp != 7) writeMemory(address, 8, result);
+                    }
+                } else {
+                    long left = readOperand(e, width);
+                    result = alu(e.aluOp, left, e.imm, width);
+                    if (e.aluOp != 7) writeOperand(e, width, result);
+                }
                 pc = e.nextPc;
             }
             case K_ALU_ACC_IMM -> {
@@ -948,8 +1111,18 @@ public final class X86Cpu extends AbstractCpu {
             }
             case K_TEST_RM_R -> {
                 int width = e.width;
-                long left = readOperand(e, width);
-                testValue(left, readReg(e.reg, width), width);
+                if (width == 4) {
+                    long left = e.hasMem ? readMemory(resolveDecodedAddress(e), 4)
+                            : regs[e.rmReg & 15] & MASK32;
+                    alu(4, left, regs[e.reg & 15] & MASK32, 4);
+                } else if (width == 8) {
+                    long left = e.hasMem ? readMemory(resolveDecodedAddress(e), 8)
+                            : regs[e.rmReg & 15];
+                    alu(4, left, regs[e.reg & 15], 8);
+                } else {
+                    long left = readOperand(e, width);
+                    testValue(left, readReg(e.reg, width), width);
+                }
                 pc = e.nextPc;
             }
             case K_TEST_RM_IMM -> {
@@ -963,7 +1136,13 @@ public final class X86Cpu extends AbstractCpu {
                 pc = e.nextPc;
             }
             case K_MOV_R_IMM -> {
-                writeReg(e.reg, e.width, e.imm);
+                if (e.width == 4) {
+                    regs[e.reg & 15] = e.imm & MASK32;
+                } else if (e.width == 8) {
+                    regs[e.reg & 15] = e.imm;
+                } else {
+                    writeReg(e.reg, e.width, e.imm);
+                }
                 pc = e.nextPc;
             }
             case K_MOV_R8_IMM -> {
@@ -1061,7 +1240,13 @@ public final class X86Cpu extends AbstractCpu {
             }
             case K_MOVZX_SX -> {
                 int sourceWidth = (e.aluOp == 0xB6 || e.aluOp == 0xBE) ? 1 : 2;
-                long value = readOperand(e, sourceWidth);
+                long value;
+                if (!e.hasMem) {
+                    value = sourceWidth == 1 ? readReg(e.rmReg, 1)
+                            : regs[e.rmReg & 15] & 0xFFFFL;
+                } else {
+                    value = readOperand(e, sourceWidth);
+                }
                 if (e.aluOp == 0xBE) {
                     value = (byte) value;
                 } else if (e.aluOp == 0xBF) {
@@ -1257,7 +1442,7 @@ public final class X86Cpu extends AbstractCpu {
     private long flagsWord() {
         long value = 0x202;
         if (cf) value |= 0x001;
-        if (pf) value |= 0x004;
+        if (parityFlag()) value |= 0x004;
         if (af) value |= 0x010;
         if (zf) value |= 0x040;
         if (sf) value |= 0x080;
@@ -1268,6 +1453,7 @@ public final class X86Cpu extends AbstractCpu {
     private void setFlagsFromWord(long value) {
         cf = (value & 0x001) != 0;
         pf = (value & 0x004) != 0;
+        parityValid = true;
         af = (value & 0x010) != 0;
         zf = (value & 0x040) != 0;
         sf = (value & 0x080) != 0;
@@ -1277,7 +1463,16 @@ public final class X86Cpu extends AbstractCpu {
     private void setSZP(long result, int bits) {
         zf = result == 0;
         sf = ((result >>> (bits - 1)) & 1) != 0;
-        pf = (Integer.bitCount((int) (result & 0xFF)) & 1) == 0;
+        parityResult = result;
+        parityValid = false;
+    }
+
+    private boolean parityFlag() {
+        if (!parityValid) {
+            pf = (Integer.bitCount((int) parityResult & 0xFF) & 1) == 0;
+            parityValid = true;
+        }
+        return pf;
     }
 
     private boolean jcc(int cc) {
@@ -1287,7 +1482,7 @@ public final class X86Cpu extends AbstractCpu {
             case 2 -> zf;
             case 3 -> cf || zf;
             case 4 -> sf;
-            case 5 -> pf;
+            case 5 -> parityFlag();
             case 6 -> sf != of;
             case 7 -> zf || (sf != of);
             default -> throw new IllegalStateException();
@@ -1715,6 +1910,124 @@ public final class X86Cpu extends AbstractCpu {
         }
         regs[RAX] = q.longValue();
         regs[RDX] = r.longValue();
+    }
+
+    private boolean isBlockTerminator(int kind) {
+        return switch (kind) {
+            case K_JMP_REL, K_JMP_RM, K_CALL_REL, K_CALL_RM,
+                    K_RET, K_RET_IMM, K_SYSCALL, K_INT80, K_LOOP -> true;
+            default -> false;
+        };
+    }
+
+    private static boolean writesMemory(Decoded e) {
+        return switch (e.kind) {
+            case K_MOV_RM_R, K_MOV_RM_IMM, K_INCDEC, K_POP_RM, K_XCHG_RM_R,
+                    K_SHIFT_IMM, K_SHIFT_CL, K_SHIFT_1, K_SETCC -> e.hasMem;
+            case K_MOV_MOFFS_STORE -> true;
+            case K_ALU_RM_R, K_ALU_R_IMM -> e.hasMem && e.aluOp != 7;
+            case K_GROUP3 -> e.hasMem && (e.aluOp == 2 || e.aluOp == 3);
+            case K_PUSH_R, K_PUSH_IMM, K_PUSH_RM, K_PUSH_FLAGS, K_CALL_REL, K_CALL_RM -> true;
+            default -> false;
+        };
+    }
+
+    private Block buildBlock(long at, long codeVersion, Block ignored) {
+        Block b = new Block();
+        for (int i = 0; i < b.instructions.length; i++) b.instructions[i] = new Decoded();
+        b.start = at;
+        b.version = codeVersion;
+        b.fallback = false;
+        long page = at >>> Memory.PAGE_SHIFT;
+        long cursor = at;
+        int count = 0;
+        while (count < MAX_BLOCK_SIZE) {
+            Decoded e = b.instructions[count];
+            decodeInstruction(cursor, e);
+            e.writesMemory = writesMemory(e);
+            count++;
+            if (e.kind == K_FALLBACK) {
+                b.fallback = true;
+                break;
+            }
+            if (isBlockTerminator(e.kind)) {
+                break;
+            }
+            cursor = e.nextPc;
+            if ((cursor >>> Memory.PAGE_SHIFT) != page) {
+                break;
+            }
+        }
+        b.count = count;
+        return b;
+    }
+
+    @Override
+    public long run(long maxSteps) {
+        long steps = 0;
+        Block lastBlock = null;
+        long lastGeneration = -1;
+        while (!halted()) {
+            if (maxSteps > 0 && steps >= maxSteps) {
+                return -1;
+            }
+            long at = mode32 ? pc & MASK32 : pc;
+            long generation = memory.codeGeneration();
+            Block b = null;
+            if (lastBlock != null && generation == lastGeneration) {
+                b = lastBlock.lookupSuccessor(at, generation);
+            }
+            if (b == null) {
+                long codeVersion = memory.codeVersion(at);
+                if (codeVersion < 0) {
+                    stepGeneric(at);
+                    steps++;
+                    lastBlock = null;
+                    continue;
+                }
+                int slot = (int) (at >>> 1) & (BLOCK_CACHE_SIZE - 1);
+                b = blockCache[slot];
+                if (b == null || b.start != at || b.version != codeVersion) {
+                    b = buildBlock(at, codeVersion, b);
+                    blockCache[slot] = b;
+                }
+                if (b.fallback) {
+                    stepGeneric(at);
+                    steps++;
+                    lastBlock = null;
+                    continue;
+                }
+                if (lastBlock != null && generation == lastGeneration) {
+                    lastBlock.recordSuccessor(at, b, generation);
+                }
+            }
+            Decoded[] instructions = b.instructions;
+            int limit = b.count;
+            if (maxSteps > 0 && steps + limit > maxSteps) {
+                limit = (int) (maxSteps - steps);
+            }
+            int i = 0;
+            for (; i < limit; i++) {
+                Decoded e = instructions[i];
+                if (e.kind == K_JCC_REL) {
+                    pc = jcc(e.aluOp) ? e.imm : e.nextPc;
+                } else {
+                    executeDecoded(e);
+                }
+                boolean stop = e.writesMemory && memory.codeGeneration() != generation;
+                if (e.kind == K_JCC_REL && pc != e.nextPc) {
+                    stop = true;
+                }
+                if (stop) {
+                    i++;
+                    break;
+                }
+            }
+            steps += i;
+            lastBlock = b;
+            lastGeneration = generation;
+        }
+        return steps;
     }
 
     @Override

@@ -10,7 +10,6 @@ import com.oracle.truffle.api.TruffleLanguage.ContextReference;
 import com.oracle.truffle.api.frame.VirtualFrame;
 import com.oracle.truffle.api.nodes.Node;
 import com.oracle.truffle.api.nodes.RootNode;
-import com.oracle.truffle.api.nodes.Node.Child;
 import com.oracle.truffle.api.source.Source;
 import org.graalvm.options.OptionCategory;
 import org.graalvm.options.OptionKey;
@@ -75,7 +74,6 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
 
     private static final class CpuRootNode extends RootNode {
         private final byte[] image;
-        @Child private CpuBlockNode block = new CpuBlockNode();
 
         CpuRootNode(CpuLanguage language, byte[] image) {
             super(language);
@@ -84,7 +82,7 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
 
         @Override
         public Object execute(VirtualFrame frame) {
-            return CpuLanguage.currentContext(this).runProgram(image, block);
+            return CpuLanguage.currentContext(this).runProgram(image);
         }
 
         @Override

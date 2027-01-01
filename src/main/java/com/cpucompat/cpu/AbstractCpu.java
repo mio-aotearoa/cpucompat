@@ -33,7 +33,7 @@ public abstract class AbstractCpu implements Cpu {
     }
 
     /** Runs the hot instruction loop on the concrete CPU instance. */
-    public final long run(long maxSteps) {
+    public long run(long maxSteps) {
         long steps = 0;
         while (!halted()) {
             if (maxSteps > 0 && steps >= maxSteps) {

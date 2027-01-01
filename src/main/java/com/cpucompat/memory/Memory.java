@@ -3,6 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.memory;
 
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.VarHandle;
+import java.nio.ByteOrder;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -14,6 +17,12 @@ public final class Memory {
     public static final int PAGE_SHIFT = 12;
     public static final int PAGE_SIZE = 1 << PAGE_SHIFT;
     public static final long PAGE_MASK = PAGE_SIZE - 1;
+    private static final VarHandle SHORT_LE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle INT_LE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
+    private static final VarHandle SHORT_BE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
+    private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
     private final Map<Long, byte[]> pages = new HashMap<>();
     private final Map<Long, Long> executablePageVersions = new HashMap<>();
@@ -22,14 +31,17 @@ public final class Memory {
     private final byte[][] cachedPages = new byte[PAGE_CACHE_SIZE][];
     private long hotPageNumber = Long.MIN_VALUE;
     private byte[] hotPage;
-    private long hotExecutablePageNumber = Long.MIN_VALUE;
-    private long hotExecutableVersion;
-    private long hotNonExecutableWritePage = Long.MIN_VALUE;
+    private static final int EXEC_CACHE_SIZE = 1024;
+    private final long[] cachedExecPageNumbers = new long[EXEC_CACHE_SIZE];
+    private final long[] cachedExecVersions = new long[EXEC_CACHE_SIZE];
+    private long badNonExecutableWritePage = Long.MIN_VALUE;
+    private long codeGeneration;
     private static final int NON_EXEC_CACHE_SIZE = 64;
     private final long[] nonExecutableWritePages = new long[NON_EXEC_CACHE_SIZE];
 
     public Memory() {
         java.util.Arrays.fill(cachedPageNumbers, Long.MIN_VALUE);
+        java.util.Arrays.fill(cachedExecPageNumbers, Long.MIN_VALUE);
         java.util.Arrays.fill(nonExecutableWritePages, Long.MIN_VALUE);
     }
 
@@ -69,25 +81,29 @@ public final class Memory {
         for (long page = first; ; page++) {
             executablePageVersions.putIfAbsent(page, 0L);
             nonExecutableWritePages[(int) page & (NON_EXEC_CACHE_SIZE - 1)] = Long.MIN_VALUE;
-            if (page == hotNonExecutableWritePage) {
-                hotNonExecutableWritePage = Long.MIN_VALUE;
+            if (page == badNonExecutableWritePage) {
+                badNonExecutableWritePage = Long.MIN_VALUE;
             }
             if (page == last) break;
         }
     }
 
+    public long codeGeneration() {
+        return codeGeneration;
+    }
+
     public long codeVersion(long address) {
         long page = address >>> PAGE_SHIFT;
-        if (page == hotExecutablePageNumber) {
-            return hotExecutableVersion;
+        int slot = (int) page & (EXEC_CACHE_SIZE - 1);
+        if (cachedExecPageNumbers[slot] == page) {
+            return cachedExecVersions[slot];
         }
-        flushHotExecutableVersion();
         Long version = executablePageVersions.get(page);
         if (version == null) {
             return -1L;
         }
-        hotExecutablePageNumber = page;
-        hotExecutableVersion = version;
+        cachedExecPageNumbers[slot] = page;
+        cachedExecVersions[slot] = version;
         return version;
     }
 
@@ -121,8 +137,7 @@ public final class Memory {
     public int read16(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
             byte[] p = page(address, false, 2);
-            int offset = (int) (address & PAGE_MASK);
-            return (p[offset] & 0xFF) | ((p[offset + 1] & 0xFF) << 8);
+            return Short.toUnsignedInt((short) SHORT_LE.get(p, (int) (address & PAGE_MASK)));
         }
         return read8(address) | (read8(address + 1) << 8);
     }
@@ -130,11 +145,7 @@ public final class Memory {
     public long read32(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
             byte[] p = page(address, false, 4);
-            int offset = (int) (address & PAGE_MASK);
-            return (p[offset] & 0xFFL)
-                    | ((p[offset + 1] & 0xFFL) << 8)
-                    | ((p[offset + 2] & 0xFFL) << 16)
-                    | ((p[offset + 3] & 0xFFL) << 24);
+            return Integer.toUnsignedLong((int) INT_LE.get(p, (int) (address & PAGE_MASK)));
         }
         return (read8(address)
                 | (read8(address + 1) << 8)
@@ -145,15 +156,7 @@ public final class Memory {
     public long read64(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
             byte[] p = page(address, false, 8);
-            int offset = (int) (address & PAGE_MASK);
-            return (p[offset] & 0xFFL)
-                    | ((p[offset + 1] & 0xFFL) << 8)
-                    | ((p[offset + 2] & 0xFFL) << 16)
-                    | ((p[offset + 3] & 0xFFL) << 24)
-                    | ((p[offset + 4] & 0xFFL) << 32)
-                    | ((p[offset + 5] & 0xFFL) << 40)
-                    | ((p[offset + 6] & 0xFFL) << 48)
-                    | ((p[offset + 7] & 0xFFL) << 56);
+            return (long) LONG_LE.get(p, (int) (address & PAGE_MASK));
         }
         return read32(address) | (read32(address + 4) << 32);
     }
@@ -167,9 +170,7 @@ public final class Memory {
     public void write16(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
             byte[] p = page(address, true, 2);
-            int offset = (int) (address & PAGE_MASK);
-            p[offset] = (byte) value;
-            p[offset + 1] = (byte) (value >>> 8);
+            SHORT_LE.set(p, (int) (address & PAGE_MASK), (short) value);
             bumpCodeVersion(address);
             return;
         }
@@ -180,11 +181,7 @@ public final class Memory {
     public void write32(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
             byte[] p = page(address, true, 4);
-            int offset = (int) (address & PAGE_MASK);
-            p[offset] = (byte) value;
-            p[offset + 1] = (byte) (value >>> 8);
-            p[offset + 2] = (byte) (value >>> 16);
-            p[offset + 3] = (byte) (value >>> 24);
+            INT_LE.set(p, (int) (address & PAGE_MASK), (int) value);
             bumpCodeVersion(address);
             return;
         }
@@ -197,15 +194,7 @@ public final class Memory {
     public void write64(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
             byte[] p = page(address, true, 8);
-            int offset = (int) (address & PAGE_MASK);
-            p[offset] = (byte) value;
-            p[offset + 1] = (byte) (value >>> 8);
-            p[offset + 2] = (byte) (value >>> 16);
-            p[offset + 3] = (byte) (value >>> 24);
-            p[offset + 4] = (byte) (value >>> 32);
-            p[offset + 5] = (byte) (value >>> 40);
-            p[offset + 6] = (byte) (value >>> 48);
-            p[offset + 7] = (byte) (value >>> 56);
+            LONG_LE.set(p, (int) (address & PAGE_MASK), value);
             bumpCodeVersion(address);
             return;
         }
@@ -214,10 +203,18 @@ public final class Memory {
     }
 
     public int read16BE(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            byte[] p = page(address, false, 2);
+            return Short.toUnsignedInt((short) SHORT_BE.get(p, (int) (address & PAGE_MASK)));
+        }
         return (read8(address) << 8) | read8(address + 1);
     }
 
     public long read32BE(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            byte[] p = page(address, false, 4);
+            return Integer.toUnsignedLong((int) INT_BE.get(p, (int) (address & PAGE_MASK)));
+        }
         return ((long) read8(address) << 24)
                 | (read8(address + 1) << 16)
                 | (read8(address + 2) << 8)
@@ -225,15 +222,31 @@ public final class Memory {
     }
 
     public long read64BE(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            byte[] p = page(address, false, 8);
+            return (long) LONG_BE.get(p, (int) (address & PAGE_MASK));
+        }
         return (read32BE(address) << 32) | read32BE(address + 4);
     }
 
     public void write16BE(long address, int value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            byte[] p = page(address, true, 2);
+            SHORT_BE.set(p, (int) (address & PAGE_MASK), (short) value);
+            bumpCodeVersion(address);
+            return;
+        }
         write8(address, value >>> 8);
         write8(address + 1, value);
     }
 
     public void write32BE(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            byte[] p = page(address, true, 4);
+            INT_BE.set(p, (int) (address & PAGE_MASK), (int) value);
+            bumpCodeVersion(address);
+            return;
+        }
         write8(address, (int) (value >>> 24));
         write8(address + 1, (int) (value >>> 16));
         write8(address + 2, (int) (value >>> 8));
@@ -241,6 +254,12 @@ public final class Memory {
     }
 
     public void write64BE(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            byte[] p = page(address, true, 8);
+            LONG_BE.set(p, (int) (address & PAGE_MASK), value);
+            bumpCodeVersion(address);
+            return;
+        }
         write32BE(address, value >>> 32);
         write32BE(address + 4, value);
     }
@@ -278,34 +297,27 @@ public final class Memory {
 
     private void bumpCodeVersion(long address) {
         long page = address >>> PAGE_SHIFT;
-        if (page == hotExecutablePageNumber) {
-            hotExecutableVersion++;
-            return;
-        }
-        if (page == hotNonExecutableWritePage) {
+        if (page == badNonExecutableWritePage) {
             return;
         }
         int execSlot = (int) page & (NON_EXEC_CACHE_SIZE - 1);
         if (nonExecutableWritePages[execSlot] == page) {
-            hotNonExecutableWritePage = page;
+            badNonExecutableWritePage = page;
             return;
         }
         Long version = executablePageVersions.get(page);
         if (version != null) {
-            flushHotExecutableVersion();
-            hotExecutablePageNumber = page;
-            hotExecutableVersion = version + 1;
-            executablePageVersions.put(page, hotExecutableVersion);
-            hotNonExecutableWritePage = Long.MIN_VALUE;
+            long next = version + 1;
+            executablePageVersions.put(page, next);
+            int slot = (int) page & (EXEC_CACHE_SIZE - 1);
+            if (cachedExecPageNumbers[slot] == page) {
+                cachedExecVersions[slot] = next;
+            }
+            codeGeneration++;
+            badNonExecutableWritePage = Long.MIN_VALUE;
         } else {
             nonExecutableWritePages[execSlot] = page;
-            hotNonExecutableWritePage = page;
-        }
-    }
-
-    private void flushHotExecutableVersion() {
-        if (hotExecutablePageNumber != Long.MIN_VALUE) {
-            executablePageVersions.put(hotExecutablePageNumber, hotExecutableVersion);
+            badNonExecutableWritePage = page;
         }
     }
 
