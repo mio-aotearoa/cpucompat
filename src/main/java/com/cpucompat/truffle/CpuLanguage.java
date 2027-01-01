@@ -6,7 +6,9 @@ package com.cpucompat.truffle;
 import com.oracle.truffle.api.CallTarget;
 import com.oracle.truffle.api.Option;
 import com.oracle.truffle.api.TruffleLanguage;
+import com.oracle.truffle.api.TruffleLanguage.ContextReference;
 import com.oracle.truffle.api.frame.VirtualFrame;
+import com.oracle.truffle.api.nodes.Node;
 import com.oracle.truffle.api.nodes.RootNode;
 import com.oracle.truffle.api.nodes.Node.Child;
 import com.oracle.truffle.api.source.Source;
@@ -25,6 +27,7 @@ import org.graalvm.options.OptionStability;
         defaultMimeType = CpuLanguage.MIME_TYPE,
         byteMimeTypes = {CpuLanguage.MIME_TYPE})
 public final class CpuLanguage extends TruffleLanguage<CpuContext> {
+    private static final ContextReference<CpuContext> CONTEXT = ContextReference.create(CpuLanguage.class);
     public static final String ID = "cpucompat";
     public static final String MIME_TYPE = "application/x-cpucompat-elf";
 
@@ -49,8 +52,8 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
     public CpuLanguage() {
     }
 
-    static CpuContext currentContext() {
-        return getCurrentContext(CpuLanguage.class);
+    static CpuContext currentContext(Node node) {
+        return CONTEXT.get(node);
     }
 
     @Override
@@ -81,7 +84,7 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
 
         @Override
         public Object execute(VirtualFrame frame) {
-            return CpuLanguage.currentContext().runProgram(image, block);
+            return CpuLanguage.currentContext(this).runProgram(image, block);
         }
 
         @Override
