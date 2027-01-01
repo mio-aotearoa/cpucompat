@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build benchmarks/bench.c for each guest architecture and compare cpucompat
+# Build CoreMark for each guest architecture and compare cpucompat
 # with QEMU user mode. Full-system QEMU runs when a Linux kernel is available.
 # Requirements: Zig 0.14.1 (set ZIG=/path/to/zig). QEMU commands are optional.
 set -euo pipefail
@@ -8,15 +8,23 @@ ZIG=${ZIG:-zig}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
 ARCHS=${ARCHS-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
-SRC="$ROOT/benchmarks/bench.c"
+COREMARK="$ROOT/benchmarks/coremark"
+COREMARK_ITERATIONS=${BENCH_ITERATIONS:-2000}
+COREMARK_SOURCES=("$COREMARK/core_main.c" "$COREMARK/core_list_join.c"
+    "$COREMARK/core_matrix.c" "$COREMARK/core_state.c" "$COREMARK/core_util.c"
+    "$COREMARK/core_portme.c" "$COREMARK/ee_printf_port.c"
+    "$COREMARK/start.c")
 mkdir -p "$OUT"
 
 if [ "${BENCH_ROSETTA:-1}" != 0 ] && [ "$(uname -s)" = Darwin ] \
         && [ "$(uname -m)" = arm64 ] && command -v arch >/dev/null 2>&1; then
     rosetta="$OUT/bench-rosetta-x86_64"
-    cc -arch x86_64 -O2 -fno-builtin -fno-stack-protector -fno-pie \
-        -fno-vectorize -fno-slp-vectorize -Wl,-static -Wl,-e,_main \
-        -nostdlib "$SRC" -o "$rosetta"
+    cc -arch x86_64 -O2 -mno-sse -mno-sse2 -msoft-float -ffunction-sections -fdata-sections -fno-builtin -fno-stack-protector -fno-pie \
+        -fno-vectorize -fno-slp-vectorize -I"$COREMARK" \
+        -DFLAGS_STR='"CoreMark freestanding"' -DHAS_FLOAT=0 -DTOTAL_DATA_SIZE=2000 \
+        -DMAIN_HAS_NOARGC=1 -DMEM_METHOD=0 -DSEED_METHOD=2 \
+        -DPERFORMANCE_RUN=1 -DITERATIONS="$COREMARK_ITERATIONS" -Wl,-static -Wl,-e,__start \
+        -Wl,-dead_strip -nostdlib "${COREMARK_SOURCES[@]}" -o "$rosetta"
     run_rosetta=1
 else
     run_rosetta=0
@@ -33,9 +41,12 @@ fi
 compile_bench() {
     local arch=$1
     local elf="$OUT/bench-$arch.elf"
-    local common=(-ffreestanding -fno-builtin -fno-stack-protector -nostdlib -static
+    local common=(-ffreestanding -mno-sse -mno-sse2 -msoft-float -ffunction-sections -fdata-sections -fno-builtin -fno-stack-protector -nostdlib -static
         -fno-pie -no-pie -O2 -fno-vectorize -fno-slp-vectorize
-        -Wl,--build-id=none "$SRC" -o "$elf")
+        -I"$COREMARK" -DFLAGS_STR='"CoreMark freestanding"' -DHAS_FLOAT=0
+        -DTOTAL_DATA_SIZE=2000 -DMAIN_HAS_NOARGC=1 -DMEM_METHOD=0
+        -DSEED_METHOD=2 -DPERFORMANCE_RUN=1 -DITERATIONS="$COREMARK_ITERATIONS"
+        -Wl,--build-id=none -Wl,--gc-sections "${COREMARK_SOURCES[@]}" -o "$elf")
     case "$arch" in
         x86_64)
             "$ZIG" cc -target x86_64-linux-musl "${common[@]}" || return 1
@@ -122,7 +133,9 @@ run_timed() {
             printf '%-28s run failed exit=%d\n' "$label" "$code"
             return 1
         fi
-        checksum=$(printf '%s\n' "$out" | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+' | head -1 || true)
+        checksum=$(printf '%s\n' "$out" \
+            | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+|crcfinal[[:space:]]*:[[:space:]]*0x[0-9a-f]+' \
+            | head -1 || true)
         if [ -z "$checksum" ] || { [ -n "$expected" ] && [ "$checksum" != "$expected" ]; }; then
             printf '%-28s checksum mismatch\n' "$label"
             return 1

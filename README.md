@@ -399,9 +399,9 @@ dynamic tests.
 
 ## Benchmark
 
-`benchmarks/bench.c` is a freestanding integer benchmark with a larger sieve, matrix
-multiply and CRC32 workload. `scripts/benchmark.sh` builds it for all seven guest
-architectures with Zig and compares `cpucompat` with QEMU user mode. It also
+`benchmarks/coremark/` vendors the official EEMBC CoreMark source and license,
+with a freestanding port for the supported guest architectures. `scripts/benchmark.sh`
+builds CoreMark and compares `cpucompat` with QEMU user mode. It also
 runs a QEMU full-system x86-64 Linux guest when a kernel is available. On this
 machine the host kernel is used through `/run/booted-system/kernel`; set
 `BENCH_SYSTEM_KERNEL` and `BENCH_SYSTEM_ARCH` to test another architecture.
@@ -416,9 +416,9 @@ produce the same checksum. Set `BENCH_WARMUP` and `BENCH_RUNS` to change those
 counts. For example, with QEMU in `PATH`:
 
 ```
-cpucompat                   median=1028 ms  min=1019 max=1041 runs=5  bench checksum=3173017216 0xbd206680
-qemu-x86_64 (user)          median=  20 ms  min=  19 max=  22 runs=5  bench checksum=3173017216 0xbd206680
-qemu-system-x86_64 (linux)  median=3000 ms  min=2981 max=3024 runs=5  bench checksum=3173017216 0xbd206680
+cpucompat                   median=1028 ms  min=1019 max=1041 runs=5  crcfinal : 0x988c
+qemu-x86_64 (user)          median=  20 ms  min=  19 max=  22 runs=5  crcfinal : 0x988c
+qemu-system-x86_64 (linux)  median=3000 ms  min=2981 max=3024 runs=5  crcfinal : 0x988c
 ```
 
 On Apple Silicon macOS, the script also builds a Darwin Mach-O benchmark and
@@ -426,6 +426,8 @@ runs it through Rosetta 2. Set `BENCH_ROSETTA=0` to skip that run. Rosetta is
 only available on Apple Silicon macOS, so it is omitted on other hosts.
 
 Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
+`BENCH_ITERATIONS` controls the CoreMark iteration count and defaults to 2000.
+CoreMark's official reporting rules require a run of at least ten seconds.
 
 ## System calls
 
@@ -513,7 +515,7 @@ scripts/gen-more-fixtures.py generator for newer architecture fixtures
 scripts/gen-pi32v2-fixture.sh rebuilds hello-pi32v2.elf using pi32v2-isa
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
 scripts/benchmark.sh       builds and compares the integer benchmark
-benchmarks/bench.c         freestanding sieve, matrix and CRC32 benchmark
+benchmarks/coremark/        official CoreMark source and freestanding port
 flake.nix, flake.lock      Nix package, pinned Nixpkgs and test source inputs
 ```
 

@@ -1232,7 +1232,7 @@ public final class X86Cpu extends AbstractCpu {
                 long value = readReg(m.rm.reg, width);
                 int bit = (int) (readReg(m.reg, width) & (bits - 1));
                 boolean set = ((value >>> bit) & 1) != 0;
-                zf = set;
+                cf = set;
                 if (op2 == 0xAB) {
                     value |= 1L << bit;
                     writeReg(m.rm.reg, width, value);
@@ -1242,6 +1242,26 @@ public final class X86Cpu extends AbstractCpu {
                 } else if (op2 == 0xBB) {
                     value ^= 1L << bit;
                     writeReg(m.rm.reg, width, value);
+                }
+                pc = d.pos;
+            }
+            case 0xBA -> { // BT / BTS / BTR / BTC r/m, immediate
+                ModRM m = decodeModRM(d, rexBits);
+                if (!m.rm.isReg) {
+                    throw unsupported(0x0F00L | op2, at);
+                }
+                int bit = d.u8() & ((width * 8) - 1);
+                long value = readReg(m.rm.reg, width);
+                boolean set = ((value >>> bit) & 1) != 0;
+                cf = set;
+                if (m.reg == 5) {
+                    writeReg(m.rm.reg, width, value | (1L << bit));
+                } else if (m.reg == 6) {
+                    writeReg(m.rm.reg, width, value & ~(1L << bit));
+                } else if (m.reg == 7) {
+                    writeReg(m.rm.reg, width, value ^ (1L << bit));
+                } else if (m.reg != 4) {
+                    throw unsupported(0x0F00L | op2, at);
                 }
                 pc = d.pos;
             }
