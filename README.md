@@ -492,7 +492,7 @@ sets up the CPU and system call handler, and loops `cpu.step()` until exit or
 the step limit. Each CPU has its own decoder and state class; the shared pieces
 are the sparse page memory, ELF loader, system call layer, and Truffle wrapper.
 
-This build uses Truffle API `25.0.1`. It is a real Truffle language embeddable
+This build uses Truffle API `25.6.5.1`. It is a real Truffle language embeddable
 through the Polyglot API, but guest instructions are decoded in a Java loop
 rather than as individually specialized Truffle AST nodes. On a GraalVM JDK the
 host loop can run under the Graal JIT. The hot x86 and PowerPC dispatch loops use
