@@ -444,6 +444,18 @@ java -cp target/cpucompat-result/share/java/cpucompat.jar \
 measured timings include guest startup and context creation after the JVM has
 already warmed the Truffle execution paths.
 
+`scripts/benchmark-report.py` builds CoreMark, runs every ELF architecture with
+`BenchmarkMain`, and compares x86-64 Mach-O execution under Rosetta 2 on Apple
+Silicon macOS. It writes a Markdown table to `benchmarks/RESULTS.md`. Use
+`BENCH_ITERATIONS` (default 200), `BENCH_WARMUP` (default 2), and `BENCH_RUNS`
+(default 3) to change the run counts. Add `--commit` to commit the updated
+report automatically.
+
+```sh
+scripts/benchmark-report.py
+scripts/benchmark-report.py --commit
+```
+
 ## System calls
 
 The same operations are exposed under each architecture's Linux system call
@@ -530,6 +542,8 @@ scripts/gen-more-fixtures.py generator for newer architecture fixtures
 scripts/gen-pi32v2-fixture.sh rebuilds hello-pi32v2.elf using pi32v2-isa
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
 scripts/benchmark.sh       builds and compares the integer benchmark
+scripts/benchmark-report.py builds CoreMark and writes benchmarks/RESULTS.md
+benchmarks/RESULTS.md      generated CoreMark results table
 benchmarks/coremark/        official CoreMark source and freestanding port
 flake.nix, flake.lock      Nix package, pinned Nixpkgs and test source inputs
 ```
