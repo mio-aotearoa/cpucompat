@@ -410,6 +410,45 @@ public final class X86Cpu extends AbstractCpu {
                 return true;
             }
         }
+        if (op == 0x63 || op == 0x84 || op == 0x85) {
+            int modrm = codeByte(at, p++, cachedBytes);
+            if ((modrm >>> 6) != 3) return false;
+            int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
+            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
+            boolean oldRex = rexPresent;
+            rexPresent = localRexPresent;
+            if (op == 0x63) {
+                long value = (int) readReg(rm, 4);
+                writeReg(reg, (!mode32 && (localRex & 8) != 0) ? 8 : 4, value);
+            } else {
+                int testWidth = op == 0x84 ? 1 : ((!mode32 && (localRex & 8) != 0) ? 8 : 4);
+                testValue(readReg(rm, testWidth), readReg(reg, testWidth), testWidth);
+            }
+            rexPresent = oldRex;
+            pc = at + p;
+            return true;
+        }
+        if (op == 0x04 || op == 0x05 || op == 0x0C || op == 0x0D
+                || op == 0x14 || op == 0x15 || op == 0x1C || op == 0x1D
+                || op == 0x24 || op == 0x25 || op == 0x2C || op == 0x2D
+                || op == 0x34 || op == 0x35 || op == 0x3C || op == 0x3D) {
+            int aluOp = op >>> 3;
+            int aluWidth = (op & 1) == 0 ? 1 : width;
+            long immediate;
+            if (aluWidth == 1) {
+                immediate = codeByte(at, p++, cachedBytes);
+            } else if (aluWidth == 8) {
+                immediate = (int) codeInt(at, p, cachedBytes);
+                p += 4;
+            } else {
+                immediate = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
+                p += 4;
+            }
+            long result = alu(aluOp, readReg(RAX, aluWidth), immediate, aluWidth);
+            if (aluOp != 7) writeReg(RAX, aluWidth, result);
+            pc = at + p;
+            return true;
+        }
         if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
                 || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
                 || (op >= 0x39 && op <= 0x3B)) {
