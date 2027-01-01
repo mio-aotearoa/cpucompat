@@ -16,7 +16,7 @@ final class CpuBlockNode extends Node {
         return nodes;
     }
 
-    @ExplodeLoop
+    @ExplodeLoop(kind = ExplodeLoop.LoopExplosionKind.MERGE_EXPLODE)
     long executeFixed(AbstractCpu cpu) {
         for (int i = 0; i < BLOCK_SIZE; i++) {
             if (CompilerDirectives.injectBranchProbability(CompilerDirectives.UNLIKELY_PROBABILITY,
@@ -26,7 +26,7 @@ final class CpuBlockNode extends Node {
         return BLOCK_SIZE;
     }
 
-    @ExplodeLoop
+    @ExplodeLoop(kind = ExplodeLoop.LoopExplosionKind.MERGE_EXPLODE)
     long execute(AbstractCpu cpu, long remaining) {
         int count = (int) Math.min(BLOCK_SIZE, remaining);
         for (int i = 0; i < count; i++) {
