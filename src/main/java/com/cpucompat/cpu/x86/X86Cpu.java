@@ -20,7 +20,7 @@ import java.math.BigInteger;
 public final class X86Cpu extends AbstractCpu {
     private final long[] instructionCachePc = new long[1024];
     private final long[] instructionCacheVersion = new long[1024];
-    private final byte[][] instructionCacheBytes = new byte[1024][];
+    private final byte[][] instructionCacheBytes = new byte[1024][16];
     private static final int RAX = 0;
     private static final int RCX = 1;
     private static final int RDX = 2;
@@ -1027,11 +1027,10 @@ public final class X86Cpu extends AbstractCpu {
                 && instructionCacheVersion[cacheSlot] == codeVersion) {
             cachedBytes = instructionCacheBytes[cacheSlot];
         } else if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
-            cachedBytes = new byte[16];
+            cachedBytes = instructionCacheBytes[cacheSlot];
             for (int i = 0; i < cachedBytes.length; i++) cachedBytes[i] = (byte) memory.read8(at + i);
             instructionCachePc[cacheSlot] = at;
             instructionCacheVersion[cacheSlot] = codeVersion;
-            instructionCacheBytes[cacheSlot] = cachedBytes;
         }
         if (tryFastRegisterInstruction(at, cachedBytes)) return;
         Decoder d = decoder;
