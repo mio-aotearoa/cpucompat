@@ -346,6 +346,40 @@ public final class X86Cpu extends AbstractCpu {
             pc = at + p + 1L + (byte) codeByte(at, p, cachedBytes);
             return true;
         }
+        if (op == 0xFF) {
+            int modrm = codeByte(at, p++, cachedBytes);
+            if ((modrm >>> 6) != 3) return false;
+            int group = (modrm >>> 3) & 7;
+            int reg = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
+            int ffWidth = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
+            switch (group) {
+                case 0, 1 -> {
+                    long result = incDec(readReg(reg, ffWidth), ffWidth, group == 1);
+                    writeReg(reg, ffWidth, result);
+                    pc = at + p;
+                    return true;
+                }
+                case 2 -> {
+                    long returnAddress = at + p;
+                    long target = readReg(reg, stackWord());
+                    push(returnAddress);
+                    pc = target;
+                    return true;
+                }
+                case 4 -> {
+                    pc = readReg(reg, stackWord());
+                    return true;
+                }
+                case 6 -> {
+                    push(readReg(reg, stackWord()));
+                    pc = at + p;
+                    return true;
+                }
+                default -> {
+                    return false;
+                }
+            }
+        }
         if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
                 || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
                 || (op >= 0x39 && op <= 0x3B)) {
