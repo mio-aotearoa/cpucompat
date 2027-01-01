@@ -18,6 +18,11 @@
       url = "github:tidelands/pi32v2-isa/afcf24b4e16b646df32c6c36028f14056d91d513";
       flake = false;
     };
+
+    coremark = {
+      url = "github:eembc/coremark";
+      flake = false;
+    };
   };
 
   outputs =
@@ -27,6 +32,7 @@
       riscv-tests,
       riscv-test-env,
       pi32v2-isa,
+      coremark,
     }:
     let
       systems = [
@@ -83,6 +89,11 @@
         pi32v2IsaSrc = pkgs.runCommand "pi32v2-isa-src" { } ''
           mkdir -p $out
           cp -a ${pi32v2-isa}/. $out/
+        '';
+
+        coremarkSrc = pkgs.runCommand "coremark-src" { } ''
+          mkdir -p $out
+          cp -a ${coremark}/. $out/
         '';
       });
 

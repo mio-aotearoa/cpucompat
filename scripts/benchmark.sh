@@ -8,19 +8,27 @@ ZIG=${ZIG:-zig}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
 ARCHS=${ARCHS-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
-COREMARK="$ROOT/benchmarks/coremark"
+if [ -n "${COREMARK_SRC:-}" ]; then
+    COREMARK=$COREMARK_SRC
+elif [ -d "$ROOT/target/coremark-src" ]; then
+    COREMARK="$ROOT/target/coremark-src"
+else
+    echo "set COREMARK_SRC or run nix build .#coremarkSrc -o target/coremark-src" >&2
+    exit 2
+fi
+PORT="$ROOT/benchmarks/coremark-port"
 COREMARK_ITERATIONS=${BENCH_ITERATIONS:-2000}
 COREMARK_SOURCES=("$COREMARK/core_main.c" "$COREMARK/core_list_join.c"
     "$COREMARK/core_matrix.c" "$COREMARK/core_state.c" "$COREMARK/core_util.c"
-    "$COREMARK/core_portme.c" "$COREMARK/ee_printf_port.c"
-    "$COREMARK/start.c")
+    "$PORT/core_portme.c" "$PORT/ee_printf_port.c"
+    "$PORT/start.c")
 mkdir -p "$OUT"
 
 if [ "${BENCH_ROSETTA:-1}" != 0 ] && [ "$(uname -s)" = Darwin ] \
         && [ "$(uname -m)" = arm64 ] && command -v arch >/dev/null 2>&1; then
     rosetta="$OUT/bench-rosetta-x86_64"
     cc -arch x86_64 -O2 -mno-sse -mno-sse2 -msoft-float -ffunction-sections -fdata-sections -fno-builtin -fno-stack-protector -fno-pie \
-        -fno-vectorize -fno-slp-vectorize -I"$COREMARK" \
+        -fno-vectorize -fno-slp-vectorize -I"$COREMARK" -I"$PORT" \
         -DFLAGS_STR='"CoreMark freestanding"' -DHAS_FLOAT=0 -DTOTAL_DATA_SIZE=2000 \
         -DMAIN_HAS_NOARGC=1 -DMEM_METHOD=0 -DSEED_METHOD=2 \
         -DPERFORMANCE_RUN=1 -DITERATIONS="$COREMARK_ITERATIONS" -Wl,-static -Wl,-e,__start \
@@ -43,7 +51,7 @@ compile_bench() {
     local elf="$OUT/bench-$arch.elf"
     local common=(-ffreestanding -mno-sse -mno-sse2 -msoft-float -ffunction-sections -fdata-sections -fno-builtin -fno-stack-protector -nostdlib -static
         -fno-pie -no-pie -O2 -fno-vectorize -fno-slp-vectorize
-        -I"$COREMARK" -DFLAGS_STR='"CoreMark freestanding"' -DHAS_FLOAT=0
+        -I"$COREMARK" -I"$PORT" -DFLAGS_STR='"CoreMark freestanding"' -DHAS_FLOAT=0
         -DTOTAL_DATA_SIZE=2000 -DMAIN_HAS_NOARGC=1 -DMEM_METHOD=0
         -DSEED_METHOD=2 -DPERFORMANCE_RUN=1 -DITERATIONS="$COREMARK_ITERATIONS"
         -Wl,--build-id=none -Wl,--gc-sections "${COREMARK_SOURCES[@]}" -o "$elf")
@@ -116,13 +124,22 @@ run_timed() {
     shift
     local warmups=${BENCH_WARMUP:-2}
     local runs=${BENCH_RUNS:-5}
-    local i start end code out checksum expected=""
+    local i start end code out checksum expected="" warm_checksum
     local -a timings=()
     for ((i = 0; i < warmups; i++)); do
-        if ! "$@" >/dev/null 2>&1; then
+        out=$("$@" 2>&1) && code=0 || code=$?
+        if [ "$code" -ne 0 ]; then
             printf '%-28s warm-up failed\n' "$label"
             return 1
         fi
+        warm_checksum=$(printf '%s\n' "$out" \
+            | grep -aoE 'bench checksum=[0-9]+ 0x[0-9a-f]+|crcfinal[[:space:]]*:[[:space:]]*0x[0-9a-f]+' \
+            | head -1 || true)
+        if [ -z "$warm_checksum" ] || { [ -n "$expected" ] && [ "$warm_checksum" != "$expected" ]; }; then
+            printf '%-28s warm-up checksum mismatch\n' "$label"
+            return 1
+        fi
+        expected=${expected:-$warm_checksum}
     done
     for ((i = 0; i < runs; i++)); do
         # BSD date (used by macOS) does not implement %N.

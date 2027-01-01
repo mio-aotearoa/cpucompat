@@ -407,6 +407,7 @@ machine the host kernel is used through `/run/booted-system/kernel`; set
 `BENCH_SYSTEM_KERNEL` and `BENCH_SYSTEM_ARCH` to test another architecture.
 
 ```sh
+nix build .#coremarkSrc -o target/coremark-src
 ZIG=/path/to/zig scripts/benchmark.sh
 ```
 

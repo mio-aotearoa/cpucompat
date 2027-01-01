@@ -1,5 +1,21 @@
 {
   "nodes": {
+    "coremark": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1797107841,
+        "narHash": "sha256-W6PseAO67ym5aCwhA2ZfXdM/fomFkLpPwpZ7th3XZRQ=",
+        "owner": "eembc",
+        "repo": "coremark",
+        "rev": "96a71e474305e2ba177bcc5427a46f5429582bc8",
+        "type": "github"
+      },
+      "original": {
+        "owner": "eembc",
+        "repo": "coremark",
+        "type": "github"
+      }
+    },
     "nixpkgs": {
       "locked": {
         "lastModified": 1798613536,
@@ -66,6 +82,7 @@
     },
     "root": {
       "inputs": {
+        "coremark": "coremark",
         "nixpkgs": "nixpkgs",
         "pi32v2-isa": "pi32v2-isa",
         "riscv-test-env": "riscv-test-env",
