@@ -62,6 +62,11 @@ public final class CpuContext {
         } else {
             elf = ElfLoader.load(image, memory);
         }
+        for (LoadedElf.Segment segment : elf.segments()) {
+            if ((segment.flags() & 1) != 0) {
+                memory.markExecutable(segment.address(), segment.memorySize());
+            }
+        }
 
         OptionValues options = env.getOptions();
         long maxSteps = options.get(CpuLanguage.MaxSteps);

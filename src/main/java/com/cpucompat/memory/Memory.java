@@ -16,6 +16,7 @@ public final class Memory {
     public static final long PAGE_MASK = PAGE_SIZE - 1;
 
     private final Map<Long, byte[]> pages = new HashMap<>();
+    private final Map<Long, Long> executablePageVersions = new HashMap<>();
     private static final int PAGE_CACHE_SIZE = 1024;
     private final long[] cachedPageNumbers = new long[PAGE_CACHE_SIZE];
     private final byte[][] cachedPages = new byte[PAGE_CACHE_SIZE][];
@@ -53,6 +54,20 @@ public final class Memory {
 
     public boolean isMapped(long address) {
         return pages.containsKey(address >>> PAGE_SHIFT);
+    }
+
+    public void markExecutable(long start, long size) {
+        if (size <= 0) return;
+        long first = start >>> PAGE_SHIFT;
+        long last = (start + size - 1) >>> PAGE_SHIFT;
+        for (long page = first; ; page++) {
+            executablePageVersions.putIfAbsent(page, 0L);
+            if (page == last) break;
+        }
+    }
+
+    public long codeVersion(long address) {
+        return executablePageVersions.getOrDefault(address >>> PAGE_SHIFT, -1L);
     }
 
     private byte[] page(long address, boolean write, int size) {
@@ -100,6 +115,7 @@ public final class Memory {
     public void write8(long address, int value) {
         byte[] p = page(address, true, 1);
         p[(int) (address & PAGE_MASK)] = (byte) value;
+        bumpCodeVersion(address);
     }
 
     public void write16(long address, int value) {
@@ -177,8 +193,15 @@ public final class Memory {
             int inPage = (int) (current & PAGE_MASK);
             int chunk = Math.min(length - done, PAGE_SIZE - inPage);
             System.arraycopy(source, offset + done, p, inPage, chunk);
+            bumpCodeVersion(current);
             done += chunk;
         }
+    }
+
+    private void bumpCodeVersion(long address) {
+        long page = address >>> PAGE_SHIFT;
+        Long version = executablePageVersions.get(page);
+        if (version != null) executablePageVersions.put(page, version + 1);
     }
 
     public void writeBytes(long address, byte[] source) {
