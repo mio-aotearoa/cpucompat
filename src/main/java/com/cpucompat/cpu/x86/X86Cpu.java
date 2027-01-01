@@ -293,6 +293,59 @@ public final class X86Cpu extends AbstractCpu {
             pc = at + p;
             return true;
         }
+        if (op >= 0xB0 && op <= 0xB7) {
+            boolean oldRex = rexPresent;
+            rexPresent = localRexPresent;
+            writeReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), 1, codeByte(at, p, cachedBytes));
+            rexPresent = oldRex;
+            pc = at + p + 1L;
+            return true;
+        }
+        if (op >= 0x50 && op <= 0x57) {
+            push(readReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), stackWord()));
+            pc = at + p;
+            return true;
+        }
+        if (op >= 0x58 && op <= 0x5F) {
+            writeReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), stackWord(), pop());
+            pc = at + p;
+            return true;
+        }
+        if (op == 0x90 && localRex == 0) {
+            pc = at + p;
+            return true;
+        }
+        if (op == 0xC3 && localRex == 0) {
+            pc = pop();
+            return true;
+        }
+        if (op == 0xC9 && localRex == 0) {
+            regs[RSP] = mode32 ? regs[RBP] & MASK32 : regs[RBP];
+            writeReg(RBP, stackWord(), pop());
+            pc = at + p;
+            return true;
+        }
+        if (op == 0xC2) {
+            long target = pop();
+            long adjustment = codeByte(at, p, cachedBytes) | (long) codeByte(at, p + 1, cachedBytes) << 8;
+            regs[RSP] = (regs[RSP] + adjustment) & (mode32 ? MASK32 : -1L);
+            pc = target;
+            return true;
+        }
+        if (op == 0xE8) {
+            long returnAddress = at + p + 4L;
+            push(returnAddress);
+            pc = returnAddress + (int) codeInt(at, p, cachedBytes);
+            return true;
+        }
+        if (op == 0xE9) {
+            pc = at + p + 4L + (int) codeInt(at, p, cachedBytes);
+            return true;
+        }
+        if (op == 0xEB) {
+            pc = at + p + 1L + (byte) codeByte(at, p, cachedBytes);
+            return true;
+        }
         if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
                 || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
                 || (op >= 0x39 && op <= 0x3B)) {
