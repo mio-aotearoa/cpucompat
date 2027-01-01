@@ -335,15 +335,18 @@ public final class X86Cpu extends AbstractCpu {
         if (op == 0xE8) {
             long returnAddress = at + p + 4L;
             push(returnAddress);
-            pc = returnAddress + (int) codeInt(at, p, cachedBytes);
+            long target = returnAddress + (int) codeInt(at, p, cachedBytes);
+            pc = mode32 ? target & MASK32 : target;
             return true;
         }
         if (op == 0xE9) {
-            pc = at + p + 4L + (int) codeInt(at, p, cachedBytes);
+            long target = at + p + 4L + (int) codeInt(at, p, cachedBytes);
+            pc = mode32 ? target & MASK32 : target;
             return true;
         }
         if (op == 0xEB) {
-            pc = at + p + 1L + (byte) codeByte(at, p, cachedBytes);
+            long target = at + p + 1L + (byte) codeByte(at, p, cachedBytes);
+            pc = mode32 ? target & MASK32 : target;
             return true;
         }
         if (op == 0xFF) {
@@ -380,6 +383,33 @@ public final class X86Cpu extends AbstractCpu {
                 }
             }
         }
+        if (op == 0x0F) {
+            int op2 = codeByte(at, p++, cachedBytes);
+            if (op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
+                int modrm = codeByte(at, p++, cachedBytes);
+                if ((modrm >>> 6) != 3) return false;
+                int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
+                int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
+                boolean oldRex = rexPresent;
+                rexPresent = localRexPresent;
+                int extWidth = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
+                if (op2 == 0xAF) {
+                    writeReg(reg, extWidth, imulTwo(readReg(reg, extWidth), readReg(rm, extWidth), extWidth));
+                } else {
+                    int sourceWidth = switch (op2) {
+                        case 0xB6, 0xBE -> 1;
+                        default -> 2;
+                    };
+                    long source = readReg(rm, sourceWidth);
+                    long value = (op2 == 0xBE || op2 == 0xBF)
+                            ? sx(source, sourceWidth * 8) : source;
+                    writeReg(reg, extWidth, value);
+                }
+                rexPresent = oldRex;
+                pc = at + p;
+                return true;
+            }
+        }
         if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
                 || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
                 || (op >= 0x39 && op <= 0x3B)) {
@@ -397,11 +427,12 @@ public final class X86Cpu extends AbstractCpu {
                 int low = op & 7;
                 int aluOp = op >>> 3;
                 int aluWidth = (low == 0 || low == 2) ? 1 : width;
-                long left = (low == 1 || low == 3) ? readReg(rm, aluWidth) : readReg(reg, aluWidth);
-                long right = (low == 1 || low == 3) ? readReg(reg, aluWidth) : readReg(rm, aluWidth);
+                boolean destinationRm = low <= 1;
+                long left = destinationRm ? readReg(rm, aluWidth) : readReg(reg, aluWidth);
+                long right = destinationRm ? readReg(reg, aluWidth) : readReg(rm, aluWidth);
                 long result = alu(aluOp, left, right, aluWidth);
                 if (aluOp != 7) {
-                    if (low == 1 || low == 3) writeReg(rm, aluWidth, result);
+                    if (destinationRm) writeReg(rm, aluWidth, result);
                     else writeReg(reg, aluWidth, result);
                 }
             }
