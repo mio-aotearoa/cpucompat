@@ -24,6 +24,7 @@ public final class Memory {
     private byte[] hotPage;
     private long hotExecutablePageNumber = Long.MIN_VALUE;
     private long hotExecutableVersion;
+    private long hotNonExecutableWritePage = Long.MIN_VALUE;
 
     public Memory() {
         java.util.Arrays.fill(cachedPageNumbers, Long.MIN_VALUE);
@@ -64,6 +65,9 @@ public final class Memory {
         long last = (start + size - 1) >>> PAGE_SHIFT;
         for (long page = first; ; page++) {
             executablePageVersions.putIfAbsent(page, 0L);
+            if (page == hotNonExecutableWritePage) {
+                hotNonExecutableWritePage = Long.MIN_VALUE;
+            }
             if (page == last) break;
         }
     }
@@ -274,12 +278,18 @@ public final class Memory {
             hotExecutableVersion++;
             return;
         }
+        if (page == hotNonExecutableWritePage) {
+            return;
+        }
         Long version = executablePageVersions.get(page);
         if (version != null) {
             flushHotExecutableVersion();
             hotExecutablePageNumber = page;
             hotExecutableVersion = version + 1;
             executablePageVersions.put(page, hotExecutableVersion);
+            hotNonExecutableWritePage = Long.MIN_VALUE;
+        } else {
+            hotNonExecutableWritePage = page;
         }
     }
 
