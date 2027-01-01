@@ -18,6 +18,9 @@ import java.math.BigInteger;
  * are not implemented.
  */
 public final class X86Cpu extends AbstractCpu {
+    private final long[] instructionCachePc = new long[1024];
+    private final long[] instructionCacheVersion = new long[1024];
+    private final byte[][] instructionCacheBytes = new byte[1024][];
     private static final int RAX = 0;
     private static final int RCX = 1;
     private static final int RDX = 2;
@@ -77,19 +80,28 @@ public final class X86Cpu extends AbstractCpu {
 
     private final class Decoder {
         long pos;
+        private final long start;
+        private final byte[] cachedBytes;
 
-        Decoder(long start) {
+        Decoder(long start, byte[] cachedBytes) {
             this.pos = start;
+            this.start = start;
+            this.cachedBytes = cachedBytes;
         }
 
         int peek() {
-            return memory.read8(pos);
+            return byteAt(pos);
         }
 
         int u8() {
-            int value = memory.read8(pos);
+            int value = byteAt(pos);
             pos++;
             return value;
+        }
+
+        private int byteAt(long address) {
+            if (cachedBytes != null) return cachedBytes[(int) (address - start)] & 0xFF;
+            return memory.read8(address);
         }
 
         int u16() {
@@ -736,7 +748,21 @@ public final class X86Cpu extends AbstractCpu {
         addr32 = mode32;
         rex = 0;
         rexPresent = false;
-        Decoder d = new Decoder(at);
+        long codeVersion = memory.codeVersion(at);
+        int cacheSlot = (int) (at >>> 4) & (instructionCachePc.length - 1);
+        byte[] cachedBytes = null;
+        if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16
+                && instructionCachePc[cacheSlot] == at
+                && instructionCacheVersion[cacheSlot] == codeVersion) {
+            cachedBytes = instructionCacheBytes[cacheSlot];
+        } else if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
+            cachedBytes = new byte[16];
+            for (int i = 0; i < cachedBytes.length; i++) cachedBytes[i] = (byte) memory.read8(at + i);
+            instructionCachePc[cacheSlot] = at;
+            instructionCacheVersion[cacheSlot] = codeVersion;
+            instructionCacheBytes[cacheSlot] = cachedBytes;
+        }
+        Decoder d = new Decoder(at, cachedBytes);
         boolean opsize16 = false;
 
         // Prefixes. A legacy prefix after REX cancels that REX.
