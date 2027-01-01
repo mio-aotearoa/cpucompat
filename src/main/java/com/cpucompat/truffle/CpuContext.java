@@ -132,6 +132,13 @@ public final class CpuContext {
     }
 
     private long runBlocks(com.cpucompat.cpu.AbstractCpu cpu, CpuBlockNode block, long maxSteps) {
+        if (maxSteps == 0) {
+            long steps = 0;
+            while (!cpu.halted()) {
+                steps += block.executeFixed(cpu);
+            }
+            return steps;
+        }
         long steps = 0;
         while (!cpu.halted()) {
             if (maxSteps > 0 && steps >= maxSteps) return -1;
