@@ -11,6 +11,16 @@ ARCHS=${ARCHS:-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
 SRC="$ROOT/benchmarks/bench.c"
 mkdir -p "$OUT"
 
+if [ "${BENCH_ROSETTA:-1}" != 0 ] && [ "$(uname -s)" = Darwin ] \
+        && [ "$(uname -m)" = arm64 ] && command -v arch >/dev/null 2>&1; then
+    rosetta="$OUT/bench-rosetta-x86_64"
+    cc -arch x86_64 -O2 -fno-pie -Wl,-no_pie -Wl,-e,_main \
+        -nostdlib "$SRC" -o "$rosetta"
+    run_rosetta=1
+else
+    run_rosetta=0
+fi
+
 if [ -n "${CPUCOMPAT:-}" ]; then
     read -r -a CPUCOMPAT_CMD <<< "$CPUCOMPAT"
 elif [ -f "$ROOT/target/cpucompat-0.1.0.jar" ]; then
@@ -166,3 +176,7 @@ for arch in $ARCHS; do
     run_timed "$system (linux)" timeout 120s "$system" "${extra[@]}" -m 128 -nographic \
         -no-reboot -kernel "$kernel" -initrd "$initrd" -append "$append"
 done
+
+if [ "$run_rosetta" = 1 ]; then
+    run_timed "Rosetta 2 (x86-64)" arch -x86_64 "$rosetta"
+fi

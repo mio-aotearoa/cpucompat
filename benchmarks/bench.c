@@ -3,7 +3,17 @@
  * QEMU user mode and a QEMU full-system Linux guest. */
 #include <stdint.h>
 
-#if defined(__x86_64__)
+#if defined(__APPLE__) && defined(__x86_64__)
+static long sys_write(long fd, const void *buf, long len) {
+    long ret;
+    __asm__ volatile("syscall" : "=a"(ret) : "a"(0x2000004L), "D"(fd), "S"(buf), "d"(len) : "rcx", "r11", "memory");
+    return ret;
+}
+static void sys_exit(long code) {
+    __asm__ volatile("syscall" :: "a"(0x2000001L), "D"(code) : "rcx", "r11", "memory");
+    __builtin_unreachable();
+}
+#elif defined(__x86_64__)
 static long sys_write(long fd, const void *buf, long len) {
     long ret;
     __asm__ volatile("syscall" : "=a"(ret) : "a"(1L), "D"(fd), "S"(buf), "d"(len) : "rcx", "r11", "memory");

@@ -418,6 +418,10 @@ qemu-x86_64 (user)                 20 ms  exit=0   bench checksum=2132714976 0x7
 qemu-system-x86_64 (linux)       3000 ms  exit=0   bench checksum=2132714976 0x7f1ea5e0
 ```
 
+On Apple Silicon macOS, the script also builds a Darwin Mach-O benchmark and
+runs it through Rosetta 2. Set `BENCH_ROSETTA=0` to skip that run. Rosetta is
+only available on Apple Silicon macOS, so it is omitted on other hosts.
+
 Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 
 ## System calls
