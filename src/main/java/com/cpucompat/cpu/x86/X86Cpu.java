@@ -104,6 +104,8 @@ public final class X86Cpu extends AbstractCpu {
     private static final int K_BSF_BSR = 49;
     private static final int K_BT = 50;
     private static final int K_BT_IMM = 51;
+    private static final int K_MOV_MOFFS_LOAD = 52;
+    private static final int K_MOV_MOFFS_STORE = 53;
 
     /** Parsed operand and operation for one cached x86 instruction site. */
     private static final class Decoded {
@@ -654,6 +656,16 @@ public final class X86Cpu extends AbstractCpu {
                 e.kind = K_POP_FLAGS;
                 e.width = stackWord();
             }
+            case 0xA0, 0xA1 -> { // MOV AL/rAX, moffs
+                e.kind = K_MOV_MOFFS_LOAD;
+                e.width = op == 0xA0 ? 1 : opsize;
+                e.imm = (addr32Local || mode32) ? (d.u32() & MASK32) : d.u64();
+            }
+            case 0xA2, 0xA3 -> { // MOV moffs, AL/rAX
+                e.kind = K_MOV_MOFFS_STORE;
+                e.width = op == 0xA2 ? 1 : opsize;
+                e.imm = (addr32Local || mode32) ? (d.u32() & MASK32) : d.u64();
+            }
             case 0xA8 -> { // TEST AL, imm8
                 e.kind = K_TEST_ACC_IMM;
                 e.width = 1;
@@ -1197,6 +1209,14 @@ public final class X86Cpu extends AbstractCpu {
                 } else if (group == 7) {
                     writeReg(e.rmReg, width, value ^ (1L << bit));
                 }
+                pc = e.nextPc;
+            }
+            case K_MOV_MOFFS_LOAD -> {
+                writeReg(RAX, e.width, readMemory(e.imm, e.width));
+                pc = e.nextPc;
+            }
+            case K_MOV_MOFFS_STORE -> {
+                writeMemory(e.imm, e.width, readReg(RAX, e.width));
                 pc = e.nextPc;
             }
             default -> throw new IllegalStateException();
@@ -1992,6 +2012,18 @@ public final class X86Cpu extends AbstractCpu {
             }
             case 0x9D -> { // POPFQ
                 setFlagsFromWord(pop());
+                pc = d.pos;
+            }
+            case 0xA0, 0xA1 -> { // MOV AL/rAX, moffs
+                int width = op == 0xA0 ? 1 : opsize;
+                long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
+                writeReg(RAX, width, readMemory(address, width));
+                pc = d.pos;
+            }
+            case 0xA2, 0xA3 -> { // MOV moffs, AL/rAX
+                int width = op == 0xA2 ? 1 : opsize;
+                long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
+                writeMemory(address, width, readReg(RAX, width));
                 pc = d.pos;
             }
             case 0xA8 -> { // TEST AL, imm8

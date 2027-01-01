@@ -16,6 +16,8 @@ import com.cpucompat.sys.SyscallHandler;
  */
 public final class AArch64Cpu extends AbstractCpu {
     private final long[] x = new long[31];
+    private final long[] vlo = new long[32];
+    private final long[] vhi = new long[32];
     private long sp;
     private boolean flagN;
     private boolean flagZ;
@@ -34,6 +36,8 @@ public final class AArch64Cpu extends AbstractCpu {
     @Override
     public void init(long entry, long stackPointer) {
         java.util.Arrays.fill(x, 0);
+        java.util.Arrays.fill(vlo, 0);
+        java.util.Arrays.fill(vhi, 0);
         pc = entry;
         sp = stackPointer;
         flagN = flagZ = flagC = flagV = false;
@@ -141,10 +145,16 @@ public final class AArch64Cpu extends AbstractCpu {
     }
 
     private static long rotateRight(long value, int amount, int width) {
-        if (width == 32) {
-            return Integer.rotateRight((int) value, amount & 31) & 0xFFFF_FFFFL;
+        if (width == 64) {
+            return Long.rotateRight(value, amount & 63);
         }
-        return Long.rotateRight(value, amount & 63);
+        long mask = (1L << width) - 1;
+        long v = value & mask;
+        int a = amount & (width - 1);
+        if (a == 0) {
+            return v;
+        }
+        return ((v >>> a) | (v << (width - a))) & mask;
     }
 
     /**
@@ -316,6 +326,26 @@ public final class AArch64Cpu extends AbstractCpu {
             return;
         }
 
+        // Extract register: EXTR
+        if ((insn & 0x7F80_0000L) == 0x1380_0000L) {
+            int imms = (int) ((insn >>> 10) & 0x3F);
+            long a = readX(rn, sf);
+            long b = readX(rm, sf);
+            long result;
+            if (sf) {
+                result = imms == 0 ? b : (b >>> imms) | (a << (64 - imms));
+            } else {
+                int m = imms & 31;
+                long a32 = a & 0xFFFF_FFFFL;
+                long b32 = b & 0xFFFF_FFFFL;
+                result = m == 0 ? b32 : (b32 >>> m) | (a32 << (32 - m));
+                result &= 0xFFFF_FFFFL;
+            }
+            writeX(rd, result, sf);
+            pc = next;
+            return;
+        }
+
         // Logical (shifted register)
         if ((insn & 0x1F00_0000L) == 0x0A00_0000L) {
             int opc = (int) ((insn >>> 29) & 3);
@@ -473,13 +503,38 @@ public final class AArch64Cpu extends AbstractCpu {
         }
 
         // Load/store pair
-        if ((insn & 0x3C00_0000L) == 0x2800_0000L) {
+        boolean vectorPair = (insn & 0x3C00_0000L) == 0x2C00_0000L;
+        if ((insn & 0x3C00_0000L) == 0x2800_0000L || vectorPair) {
             int opc = (int) ((insn >>> 30) & 3);
             int mode = (int) ((insn >>> 23) & 7);
             boolean load = (insn & 0x0040_0000L) != 0;
             int rt2 = (int) ((insn >>> 10) & 31);
-            if (opc == 3 || mode > 3) {
+            if (mode > 3 || (!vectorPair && opc == 3)) {
                 throw unsupported(insn, at);
+            }
+            if (vectorPair) {
+                if (opc != 2) { // only 128-bit Q pairs are implemented
+                    throw unsupported(insn, at);
+                }
+                long offset = sx((insn >>> 15) & 0x7F, 7) << 4;
+                long base = readSp(rn, true);
+                long address = (mode == 1) ? base : base + offset;
+                if (load) {
+                    vlo[rd] = memory.read64(address);
+                    vhi[rd] = memory.read64(address + 8);
+                    vlo[rt2] = memory.read64(address + 16);
+                    vhi[rt2] = memory.read64(address + 24);
+                } else {
+                    memory.write64(address, vlo[rd]);
+                    memory.write64(address + 8, vhi[rd]);
+                    memory.write64(address + 16, vlo[rt2]);
+                    memory.write64(address + 24, vhi[rt2]);
+                }
+                if (mode == 1 || mode == 3) {
+                    writeSp(rn, base + offset, true);
+                }
+                pc = next;
+                return;
             }
             boolean is64 = opc == 2;
             boolean signedWordPair = opc == 1; // LDPSW
@@ -617,7 +672,7 @@ public final class AArch64Cpu extends AbstractCpu {
 
         // Test and branch: TBZ / TBNZ
         if ((insn & 0x7E00_0000L) == 0x3600_0000L) {
-            int bit = (int) (((insn >>> 31) & 1) << 5 | ((insn >>> 19) & 1));
+            int bit = (int) ((((insn >>> 31) & 1) << 5) | ((insn >>> 19) & 0x1F));
             boolean nonzero = (insn & 0x0100_0000L) != 0;
             long offset = sx((insn >>> 5) & 0x3FFF, 14) << 2;
             long value = readX(rd, sf);

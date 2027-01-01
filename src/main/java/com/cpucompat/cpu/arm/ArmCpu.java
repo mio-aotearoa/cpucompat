@@ -67,6 +67,9 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     private boolean condition(int cond) {
+        if (cond == 15) {
+            return true;
+        }
         boolean base = switch (cond >>> 1) {
             case 0 -> z;
             case 1 -> c;
@@ -203,6 +206,9 @@ public final class ArmCpu extends AbstractCpu {
         if (execBitField(insn, at)) {
             return;
         }
+        if (execExtend(insn, at)) {
+            return;
+        }
         if (execLoadStore(insn, at)) {
             return;
         }
@@ -210,9 +216,6 @@ public final class ArmCpu extends AbstractCpu {
             return;
         }
         if (execBlockTransfer(insn, at)) {
-            return;
-        }
-        if (execExtend(insn, at)) {
             return;
         }
         if (execSvc(insn, at)) {
@@ -262,6 +265,10 @@ public final class ArmCpu extends AbstractCpu {
         // with data processing when bit 25 is zero.
         if ((insn & 0x0E00_0090L) == 0x0000_0090L) {
             return false;
+        }
+        long halfKey = insn & 0x0FF0_00F0L;
+        if (halfKey == 0x0100_0080L || halfKey == 0x0160_0080L) {
+            return false; // halfword multiply
         }
         int opcode = (int) ((insn >>> 21) & 0xF);
         boolean s = ((insn >>> 20) & 1) != 0;
@@ -383,6 +390,47 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     private boolean execMultiply(long insn, long at) {
+        long halfKey = insn & 0x0FF0_00F0L;
+        if (halfKey == 0x0100_0080L || halfKey == 0x0160_0080L) { // SMLABB / SMULBB
+            boolean mul = halfKey == 0x0160_0080L;
+            int rd = (int) ((insn >>> 16) & 0xF);
+            int ra = (int) ((insn >>> 12) & 0xF);
+            int rm = (int) ((insn >>> 8) & 0xF);
+            int rn = (int) (insn & 0xF);
+            long a = (short) (readReg(rn, at) & 0xFFFF);
+            long b = (short) (readReg(rm, at) & 0xFFFF);
+            long product = a * b;
+            if (!mul) {
+                product += sx(readReg(ra, at), 32);
+            }
+            writeReg(rd, product & MASK, at);
+            return true;
+        }
+        long divideKey = insn & 0x0FF0_F0F0L;
+        if (divideKey == 0x0730_F010L || divideKey == 0x0710_F010L) { // UDIV / SDIV
+            int rd = (int) ((insn >>> 16) & 0xF);
+            int rn = (int) (insn & 0xF);
+            int rm = (int) ((insn >>> 8) & 0xF);
+            int dividend = (int) readReg(rn, at);
+            int divisor = (int) readReg(rm, at);
+            int result;
+            if (divideKey == 0x0730_F010L) {
+                result = divisor == 0 ? 0 : Integer.divideUnsigned(dividend, divisor);
+            } else {
+                result = divisor == 0 ? 0 : dividend / divisor;
+            }
+            writeReg(rd, result, at);
+            return true;
+        }
+        if ((insn & 0x0FF0_00F0L) == 0x0060_0090L) { // MLS
+            int rd = (int) ((insn >>> 16) & 0xF);
+            int ra = (int) ((insn >>> 12) & 0xF);
+            int rs = (int) ((insn >>> 8) & 0xF);
+            int rn = (int) (insn & 0xF);
+            long result = (readReg(ra, at) - readReg(rn, at) * readReg(rs, at)) & MASK;
+            writeReg(rd, result, at);
+            return true;
+        }
         if ((insn & 0x0FC0_00F0L) == 0x0000_0090L) { // MUL / MLA
             boolean accumulate = ((insn >>> 21) & 1) != 0;
             boolean s = ((insn >>> 20) & 1) != 0;
@@ -527,6 +575,29 @@ public final class ArmCpu extends AbstractCpu {
         }
         long base = readReg(rn, at);
         long address = pre ? (base + offset) & MASK : base;
+        if (s == 1 && !load) {
+            // LDRD (H=0) / STRD (H=1): bit 20 is inverted for these.
+            if (h == 0) {
+                long lo = memory.read32(address);
+                long hi = memory.read32((address + 4) & MASK);
+                if (writeback || !pre) {
+                    if (rn != PC) {
+                        writeReg(rn, (base + offset) & MASK, at);
+                    }
+                }
+                writeReg(rd, lo, at);
+                writeReg(rd + 1, hi, at);
+            } else {
+                memory.write32(address, readReg(rd, at));
+                memory.write32((address + 4) & MASK, readReg(rd + 1, at));
+                if (writeback || !pre) {
+                    if (rn != PC) {
+                        writeReg(rn, (base + offset) & MASK, at);
+                    }
+                }
+            }
+            return true;
+        }
         if (load) {
             long value;
             if (h == 1) {
@@ -627,17 +698,27 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     private boolean execBitField(long insn, long at) {
-        if ((insn & 0x0FE0_0000L) != 0x07E0_0000L) {
+        long key = insn & 0x0FE0_0000L;
+        if (key != 0x07A0_0000L && key != 0x07C0_0000L && key != 0x07E0_0000L) {
             return false;
         }
         int op = (int) ((insn >>> 21) & 0xF);
         if (op != 13 && op != 14 && op != 15) {
             return false;
         }
+        long fixed = (insn >>> 4) & 7;
+        if (op == 14 ? fixed != 1 : fixed != 5) {
+            return false;
+        }
         int rd = (int) ((insn >>> 12) & 0xF);
         int rn = (int) (insn & 0xF);
         int lsb = (int) ((insn >>> 7) & 0x1F);
-        int width = (int) ((insn >>> 16) & 0x1F) + 1;
+        int field = (int) ((insn >>> 16) & 0x1F);
+        int width = op == 14 ? field - lsb + 1 : field + 1;
+        if (width <= 0 || lsb + width > 32) {
+            throw new CpuException("invalid ARM bitfield instruction 0x" + Long.toHexString(insn)
+                    + " at 0x" + Long.toHexString(at));
+        }
         long mask = width == 32 ? MASK : ((1L << width) - 1) << lsb;
         long source = readReg(rn, at);
         long result;

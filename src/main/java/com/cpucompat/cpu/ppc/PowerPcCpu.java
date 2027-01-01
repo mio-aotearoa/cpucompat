@@ -23,6 +23,7 @@ public final class PowerPcCpu extends AbstractCpu {
     private static final long CA = 0x2000_0000L;
 
     private final long[] r = new long[32];
+    private final long[] fp = new long[32];
     private long lr;
     private long ctr;
     private long cr;
@@ -40,6 +41,7 @@ public final class PowerPcCpu extends AbstractCpu {
     @Override
     public void init(long entry, long stackPointer) {
         java.util.Arrays.fill(r, 0);
+        java.util.Arrays.fill(fp, 0);
         pc = entry & MASK;
         r[1] = stackPointer & MASK;
         lr = 0;
@@ -369,6 +371,30 @@ public final class PowerPcCpu extends AbstractCpu {
                 memory.write16BE(address, (int) r[rs]);
                 if (raField != 0) r[raField] = address;
             }
+            case 48 -> { // lfs
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                fp[rt] = memory.read32BE(address);
+            }
+            case 50 -> { // lfd
+                int rt = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                fp[rt] = memory.read64BE(address);
+            }
+            case 52 -> { // stfs
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write32BE(address, fp[rs]);
+            }
+            case 54 -> { // stfd
+                int rs = (int) ((insn >>> 21) & 31);
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = (ra(raField) + sx(insn & 0xFFFF, 16)) & MASK;
+                memory.write64BE(address, fp[rs]);
+            }
             default -> throw new CpuException(String.format(
                     "unsupported PowerPC instruction 0x%08x at 0x%x", insn & MASK, at));
         }
@@ -378,6 +404,35 @@ public final class PowerPcCpu extends AbstractCpu {
         int bo = (int) ((insn >>> 21) & 31);
         int bi = (int) ((insn >>> 16) & 31);
         int xoField = (int) ((insn >>> 1) & 0x3FF);
+        if (xoField == 0) { // mcrf
+            int bf = (int) ((insn >>> 23) & 7);
+            int bfa = (int) ((insn >>> 18) & 7);
+            int srcShift = 28 - 4 * bfa;
+            int dstShift = 28 - 4 * bf;
+            long field = (cr >>> srcShift) & 0xFL;
+            cr = (cr & ~(0xFL << dstShift)) | (field << dstShift);
+            return;
+        }
+        if (xoField == 33 || xoField == 193 || xoField == 225 || xoField == 257
+                || xoField == 289 || xoField == 417 || xoField == 449) { // CR logical
+            int bt = (int) ((insn >>> 21) & 0x1F);
+            int ba = (int) ((insn >>> 16) & 0x1F);
+            int bb = (int) ((insn >>> 11) & 0x1F);
+            boolean a = crBit(ba);
+            boolean b = crBit(bb);
+            boolean result = switch (xoField) {
+                case 33 -> !(a | b);          // crnor
+                case 193 -> a ^ b;            // crxor
+                case 225 -> !(a & b);         // crnand
+                case 257 -> a & b;            // crand
+                case 289 -> !(a ^ b);         // creqv
+                case 417 -> a | !b;           // crorc
+                default -> !a | b;            // crandc
+            };
+            int shift = 31 - bt;
+            cr = (cr & ~(1L << shift)) | (result ? (1L << shift) : 0);
+            return;
+        }
         if (xoField == 16 || xoField == 528) { // bclr / bcctr
             long target = xoField == 528 ? ctr : lr;
             if (branchCondition(bo, bi)) {
@@ -427,6 +482,20 @@ public final class PowerPcCpu extends AbstractCpu {
                 long sum = (r[raField] & MASK) + (r[rb] & MASK) + (carry() ? 1 : 0);
                 r[rt] = sum & MASK;
                 setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 202 -> { // addze
+                long sum = (r[raField] & MASK) + (carry() ? 1 : 0);
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 200 -> { // subfze
+                long a = r[raField] & MASK;
+                long borrow = carry() ? 0 : 1;
+                long diff = -a - borrow;
+                r[rt] = diff & MASK;
+                setCarry(diff >= 0);
                 if (rc) setCrField(0, r[rt], 32);
             }
             case 136 -> { // subfe
