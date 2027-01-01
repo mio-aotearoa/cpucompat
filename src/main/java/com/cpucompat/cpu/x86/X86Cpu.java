@@ -46,6 +46,88 @@ public final class X86Cpu extends AbstractCpu {
     private boolean addr32;
     private final Decoder decoder = new Decoder();
 
+    // Decoded instruction cache. Each slot holds the parsed form of one guest
+    // instruction address; the version check invalidates entries when the
+    // executable page is written.
+    private static final int DECODE_CACHE_SIZE = 16384;
+    private final Decoded[] decodeCache = new Decoded[DECODE_CACHE_SIZE];
+
+    private static final int K_FALLBACK = 0;
+    private static final int K_NOP = 1;
+    private static final int K_MOV_RM_R = 2;
+    private static final int K_MOV_R_RM = 3;
+    private static final int K_ALU_RM_R = 4;
+    private static final int K_ALU_R_RM = 5;
+    private static final int K_ALU_R_IMM = 6;
+    private static final int K_ALU_ACC_IMM = 7;
+    private static final int K_MOV_R_IMM = 8;
+    private static final int K_MOV_R8_IMM = 9;
+    private static final int K_MOV_RM_IMM = 10;
+    private static final int K_TEST_RM_R = 11;
+    private static final int K_TEST_RM_IMM = 12;
+    private static final int K_TEST_ACC_IMM = 13;
+    private static final int K_LEA = 14;
+    private static final int K_INCDEC = 15;
+    private static final int K_PUSH_R = 16;
+    private static final int K_POP_R = 17;
+    private static final int K_PUSH_IMM = 18;
+    private static final int K_PUSH_RM = 19;
+    private static final int K_POP_RM = 20;
+    private static final int K_CALL_REL = 21;
+    private static final int K_CALL_RM = 22;
+    private static final int K_JMP_REL = 23;
+    private static final int K_JMP_RM = 24;
+    private static final int K_JCC_REL = 25;
+    private static final int K_RET = 26;
+    private static final int K_RET_IMM = 27;
+    private static final int K_LEAVE = 28;
+    private static final int K_SHIFT_IMM = 29;
+    private static final int K_SHIFT_CL = 30;
+    private static final int K_SHIFT_1 = 31;
+    private static final int K_IMUL_R_RM = 32;
+    private static final int K_IMUL_R_RM_IMM = 33;
+    private static final int K_GROUP3 = 34;
+    private static final int K_MOVZX_SX = 35;
+    private static final int K_MOVSXD = 36;
+    private static final int K_SETCC = 37;
+    private static final int K_CMOVCC = 38;
+    private static final int K_SYSCALL = 39;
+    private static final int K_INT80 = 40;
+    private static final int K_EXTEND_RAX = 41;
+    private static final int K_CQO = 42;
+    private static final int K_LOOP = 43;
+    private static final int K_XCHG_R = 44;
+    private static final int K_XCHG_RM_R = 45;
+    private static final int K_PUSH_FLAGS = 46;
+    private static final int K_POP_FLAGS = 47;
+    private static final int K_BSWAP = 48;
+    private static final int K_BSF_BSR = 49;
+    private static final int K_BT = 50;
+    private static final int K_BT_IMM = 51;
+
+    /** Parsed operand and operation for one cached x86 instruction site. */
+    private static final class Decoded {
+        long address;
+        long version;
+        int kind;
+        int width;
+        int reg;
+        int rmReg;
+        int aluOp;
+        long imm;
+        long nextPc;
+        int base;
+        int index;
+        int scale;
+        int disp;
+        boolean hasMem;
+        boolean hasBase;
+        boolean hasIndex;
+        boolean ripRelative;
+        boolean addr32;
+        boolean rexPresentByte;
+    }
+
     public X86Cpu(Memory memory, SyscallHandler syscalls) {
         this(memory, syscalls, false);
     }
@@ -259,250 +341,866 @@ public final class X86Cpu extends AbstractCpu {
         }
     }
 
-    /**
-     * Executes the dense register-only subset without constructing a Decoder or
-     * ModRM object. C compilers emit these forms heavily in tight integer loops.
-     * Returning false keeps every less common encoding on the complete decoder.
-     */
-    private boolean tryFastRegisterInstruction(long at, byte[] cachedBytes) {
-        int p = 0;
-        int localRex = 0;
-        boolean localRexPresent = false;
-        int first = codeByte(at, p, cachedBytes);
-        if (!mode32 && first >= 0x40 && first <= 0x4F) {
-            localRex = first;
-            localRexPresent = true;
-            p++;
+    private void decodeOperandInto(Decoder d, int rexBits, boolean addr32Local, Decoded e) {
+        int m = d.u8();
+        int mod = m >>> 6;
+        e.reg = ((m >>> 3) & 7) | ((rexBits & 4) != 0 ? 8 : 0);
+        int rmLow = m & 7;
+        e.hasMem = false;
+        e.hasBase = false;
+        e.hasIndex = false;
+        e.ripRelative = false;
+        e.addr32 = addr32Local || mode32;
+        e.disp = 0;
+        if (mod == 3) {
+            e.rmReg = rmLow | ((rexBits & 1) != 0 ? 8 : 0);
+            return;
         }
-        int op = codeByte(at, p++, cachedBytes);
-        int width = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
-        if (op >= 0xB8 && op <= 0xBF) {
-            int reg = (op & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            long imm;
-            if (width == 8) {
-                imm = codeLong(at, p, cachedBytes);
-                p += 8;
+        e.hasMem = true;
+        int rexB = (rexBits & 1) != 0 ? 8 : 0;
+        int rexX = (rexBits & 2) != 0 ? 8 : 0;
+        if (rmLow == 4) { // SIB
+            int sib = d.u8();
+            int scale = sib >>> 6;
+            int indexLow = (sib >>> 3) & 7;
+            int baseLow = sib & 7;
+            int index = indexLow | rexX;
+            int base = baseLow | rexB;
+            boolean noIndex = indexLow == 4 && rexX == 0;
+            boolean noBase = baseLow == 5 && mod == 0;
+            if (!noBase) {
+                e.hasBase = true;
+                e.base = base;
+            }
+            if (!noIndex) {
+                e.hasIndex = true;
+                e.index = index;
+                e.scale = scale;
+            }
+            if (mod == 0) {
+                if (noBase) e.disp = (int) d.u32();
+            } else if (mod == 1) {
+                e.disp = (byte) d.u8();
             } else {
-                imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
-                p += 4;
+                e.disp = (int) d.u32();
             }
-            writeReg(reg, width, imm);
-            pc = at + p;
-            return true;
-        }
-        if (op >= 0xB0 && op <= 0xB7) {
-            rexPresent = localRexPresent;
-            writeReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), 1, codeByte(at, p, cachedBytes));
-            pc = at + p + 1L;
-            return true;
-        }
-        if (op >= 0x50 && op <= 0x57) {
-            push(readReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), stackWord()));
-            pc = at + p;
-            return true;
-        }
-        if (op >= 0x58 && op <= 0x5F) {
-            writeReg((op & 7) | ((localRex & 1) != 0 ? 8 : 0), stackWord(), pop());
-            pc = at + p;
-            return true;
-        }
-        if (op == 0x90 && localRex == 0) {
-            pc = at + p;
-            return true;
-        }
-        if (op == 0xC3 && localRex == 0) {
-            pc = pop();
-            return true;
-        }
-        if (op == 0xC9 && localRex == 0) {
-            regs[RSP] = mode32 ? regs[RBP] & MASK32 : regs[RBP];
-            writeReg(RBP, stackWord(), pop());
-            pc = at + p;
-            return true;
-        }
-        if (op == 0xC2) {
-            long target = pop();
-            long adjustment = codeByte(at, p, cachedBytes) | (long) codeByte(at, p + 1, cachedBytes) << 8;
-            regs[RSP] = (regs[RSP] + adjustment) & (mode32 ? MASK32 : -1L);
-            pc = target;
-            return true;
-        }
-        if (op == 0xE8) {
-            long returnAddress = at + p + 4L;
-            push(returnAddress);
-            long target = returnAddress + (int) codeInt(at, p, cachedBytes);
-            pc = mode32 ? target & MASK32 : target;
-            return true;
-        }
-        if (op == 0xE9) {
-            long target = at + p + 4L + (int) codeInt(at, p, cachedBytes);
-            pc = mode32 ? target & MASK32 : target;
-            return true;
-        }
-        if (op == 0xEB) {
-            long target = at + p + 1L + (byte) codeByte(at, p, cachedBytes);
-            pc = mode32 ? target & MASK32 : target;
-            return true;
-        }
-        if (op == 0xFF) {
-            int modrm = codeByte(at, p++, cachedBytes);
-            if ((modrm >>> 6) != 3) return false;
-            int group = (modrm >>> 3) & 7;
-            int reg = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            int ffWidth = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
-            switch (group) {
-                case 0, 1 -> {
-                    long result = incDec(readReg(reg, ffWidth), ffWidth, group == 1);
-                    writeReg(reg, ffWidth, result);
-                    pc = at + p;
-                    return true;
-                }
-                case 2 -> {
-                    long returnAddress = at + p;
-                    long target = readReg(reg, stackWord());
-                    push(returnAddress);
-                    pc = target;
-                    return true;
-                }
-                case 4 -> {
-                    pc = readReg(reg, stackWord());
-                    return true;
-                }
-                case 6 -> {
-                    push(readReg(reg, stackWord()));
-                    pc = at + p;
-                    return true;
-                }
-                default -> {
-                    return false;
-                }
+        } else if (mod == 0 && rmLow == 5) {
+            if (mode32) {
+                e.disp = (int) d.u32();
+            } else {
+                e.ripRelative = true;
+                e.disp = (int) d.u32();
             }
+        } else {
+            e.hasBase = true;
+            e.base = rmLow | rexB;
+            if (mod == 1) {
+                e.disp = (byte) d.u8();
+            } else if (mod == 2) {
+                e.disp = (int) d.u32();
+            }
+        }
+    }
+
+    private long resolveDecodedAddress(Decoded e) {
+        long address;
+        if (e.ripRelative) {
+            address = e.nextPc + e.disp;
+        } else {
+            address = e.disp;
+            if (e.hasBase) address += regs[e.base];
+            if (e.hasIndex) address += regs[e.index] << e.scale;
+        }
+        if (e.addr32) address &= MASK32;
+        return address;
+    }
+
+    private long readOperand(Decoded e, int width) {
+        if (!e.hasMem) return readReg(e.rmReg, width);
+        return readMemory(resolveDecodedAddress(e), width);
+    }
+
+    private void writeOperand(Decoded e, int width, long value) {
+        if (!e.hasMem) {
+            writeReg(e.rmReg, width, value);
+        } else {
+            writeMemory(resolveDecodedAddress(e), width, value);
+        }
+    }
+
+    private void decodeInstruction(long at, Decoded e) {
+        Decoder d = decoder;
+        d.reset(at, null);
+        boolean opsize16 = false;
+        boolean addr32Local = mode32;
+        int rexLocal = 0;
+        boolean rexPres = false;
+        e.kind = K_FALLBACK;
+        e.imm = 0;
+        e.aluOp = 0;
+        e.hasMem = false;
+        e.hasBase = false;
+        e.hasIndex = false;
+        e.ripRelative = false;
+        e.reg = 0;
+        e.rmReg = 0;
+        while (true) {
+            int b = d.peek();
+            if (b == 0x66) {
+                d.u8();
+                opsize16 = true;
+                rexLocal = 0;
+                rexPres = false;
+            } else if (b == 0x67) {
+                if (mode32) return;
+                d.u8();
+                addr32Local = true;
+                rexLocal = 0;
+                rexPres = false;
+            } else if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26
+                    || b == 0x64 || b == 0x65 || b == 0xF0 || b == 0xF2 || b == 0xF3) {
+                d.u8();
+                rexLocal = 0;
+                rexPres = false;
+            } else if (!mode32 && b >= 0x40 && b <= 0x4F) {
+                d.u8();
+                rexLocal = b;
+                rexPres = true;
+            } else {
+                break;
+            }
+        }
+        int op = d.u8();
+        int opsize = (rexLocal & 8) != 0 ? 8 : opsize16 ? 2 : 4;
+        e.width = opsize;
+        e.rexPresentByte = rexPres;
+        e.addr32 = addr32Local || mode32;
+
+        if (mode32 && op >= 0x40 && op <= 0x4F) {
+            e.kind = K_INCDEC;
+            e.aluOp = op >= 0x48 ? 1 : 0;
+            e.rmReg = op & 7;
+            e.nextPc = d.pos;
+            return;
+        }
+        if ((op & 0xC0) == 0 && (op & 7) <= 5) {
+            int aluOp = op >>> 3;
+            int low = op & 7;
+            if (low <= 1) {
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_ALU_RM_R;
+                e.aluOp = aluOp;
+                e.width = low == 0 ? 1 : opsize;
+            } else if (low <= 3) {
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_ALU_R_RM;
+                e.aluOp = aluOp;
+                e.width = low == 2 ? 1 : opsize;
+            } else if (low == 4) {
+                e.kind = K_ALU_ACC_IMM;
+                e.aluOp = aluOp;
+                e.width = 1;
+                e.imm = d.u8();
+            } else {
+                e.kind = K_ALU_ACC_IMM;
+                e.aluOp = aluOp;
+                e.width = opsize;
+                e.imm = readImm(opsize, d);
+            }
+            e.nextPc = d.pos;
+            return;
         }
         if (op == 0x0F) {
-            int op2 = codeByte(at, p++, cachedBytes);
-            if (op2 == 0xAF || op2 == 0xB6 || op2 == 0xB7 || op2 == 0xBE || op2 == 0xBF) {
-                int modrm = codeByte(at, p++, cachedBytes);
-                if ((modrm >>> 6) != 3) return false;
-                int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
-                int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-                if (op2 == 0xB6 || op2 == 0xBE) rexPresent = localRexPresent;
-                int extWidth = (!mode32 && (localRex & 8) != 0) ? 8 : 4;
-                if (op2 == 0xAF) {
-                    writeReg(reg, extWidth, imulTwo(readReg(reg, extWidth), readReg(rm, extWidth), extWidth));
+            decode0F(d, e, rexLocal, opsize16, addr32Local);
+            return;
+        }
+        if (op >= 0x50 && op <= 0x57) {
+            e.kind = K_PUSH_R;
+            e.reg = (op & 7) | ((rexLocal & 1) != 0 ? 8 : 0);
+            e.width = stackWord();
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op >= 0x58 && op <= 0x5F) {
+            e.kind = K_POP_R;
+            e.reg = (op & 7) | ((rexLocal & 1) != 0 ? 8 : 0);
+            e.width = stackWord();
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op >= 0x70 && op <= 0x7F) {
+            long rel = (byte) d.u8();
+            e.kind = K_JCC_REL;
+            e.aluOp = op & 0xF;
+            e.nextPc = d.pos;
+            e.imm = d.pos + rel;
+            return;
+        }
+        if (op >= 0xB0 && op <= 0xB7) {
+            e.kind = K_MOV_R8_IMM;
+            e.reg = (op & 7) | ((rexLocal & 1) != 0 ? 8 : 0);
+            e.width = 1;
+            e.imm = d.u8() & 0xFF;
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op >= 0xB8 && op <= 0xBF) {
+            e.kind = K_MOV_R_IMM;
+            e.reg = (op & 7) | ((rexLocal & 1) != 0 ? 8 : 0);
+            e.width = opsize;
+            e.imm = (rexLocal & 8) != 0 ? d.u64() : opsize16 ? d.u16() : d.u32();
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op >= 0x90 && op <= 0x97) {
+            int reg = (op & 7) | ((rexLocal & 1) != 0 ? 8 : 0);
+            if (op == 0x90 && (rexLocal & 1) == 0) {
+                e.kind = K_NOP;
+            } else {
+                e.kind = K_XCHG_R;
+                e.reg = reg;
+                e.width = opsize;
+            }
+            e.nextPc = d.pos;
+            return;
+        }
+
+        switch (op) {
+            case 0x63 -> { // MOVSXD r, r/m32
+                if (mode32) return;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_MOVSXD;
+                e.width = (rexLocal & 8) != 0 ? 8 : 4;
+            }
+            case 0x68 -> { // PUSH imm32
+                e.kind = K_PUSH_IMM;
+                e.imm = (int) d.u32();
+                e.width = stackWord();
+            }
+            case 0x6A -> { // PUSH imm8
+                e.kind = K_PUSH_IMM;
+                e.imm = (byte) d.u8();
+                e.width = stackWord();
+            }
+            case 0x69, 0x6B -> { // IMUL r, r/m, imm
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_IMUL_R_RM_IMM;
+                e.width = opsize;
+                e.imm = op == 0x6B ? (byte) d.u8() : readImm(opsize, d);
+            }
+            case 0x80, 0x81, 0x83 -> { // Group 1: ALU r/m, imm
+                int width = op == 0x80 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_ALU_R_IMM;
+                e.aluOp = e.reg & 7;
+                e.width = width;
+                if (op == 0x83) {
+                    e.imm = (byte) d.u8();
+                } else if (op == 0x80) {
+                    e.imm = d.u8();
                 } else {
-                    int sourceWidth = switch (op2) {
-                        case 0xB6, 0xBE -> 1;
-                        default -> 2;
+                    e.imm = readImm(width, d);
+                }
+            }
+            case 0x84, 0x85 -> { // TEST r/m, r
+                int width = op == 0x84 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_TEST_RM_R;
+                e.width = width;
+            }
+            case 0x86, 0x87 -> { // XCHG r/m, r
+                int width = op == 0x86 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_XCHG_RM_R;
+                e.width = width;
+            }
+            case 0x88, 0x89 -> { // MOV r/m, r
+                int width = op == 0x88 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_MOV_RM_R;
+                e.width = width;
+            }
+            case 0x8A, 0x8B -> { // MOV r, r/m
+                int width = op == 0x8A ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_MOV_R_RM;
+                e.width = width;
+            }
+            case 0x8D -> { // LEA r, m
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                if (!e.hasMem) return;
+                e.kind = K_LEA;
+                e.width = opsize;
+            }
+            case 0x8F -> { // POP r/m
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                if ((e.reg & 7) != 0) return;
+                e.kind = K_POP_RM;
+                e.width = stackWord();
+            }
+            case 0x98 -> { // CBW / CWDE / CDQE
+                e.kind = K_EXTEND_RAX;
+                e.aluOp = (rexLocal & 8) != 0 ? 8 : opsize16 ? 2 : 4;
+            }
+            case 0x99 -> { // CWD / CDQ / CQO
+                e.kind = K_CQO;
+                e.aluOp = (rexLocal & 8) != 0 ? 8 : opsize16 ? 2 : 4;
+            }
+            case 0x9C -> { // PUSHFQ
+                e.kind = K_PUSH_FLAGS;
+                e.width = stackWord();
+            }
+            case 0x9D -> { // POPFQ
+                e.kind = K_POP_FLAGS;
+                e.width = stackWord();
+            }
+            case 0xA8 -> { // TEST AL, imm8
+                e.kind = K_TEST_ACC_IMM;
+                e.width = 1;
+                e.imm = d.u8();
+            }
+            case 0xA9 -> { // TEST rAX, imm
+                e.kind = K_TEST_ACC_IMM;
+                e.width = opsize;
+                e.imm = readImm(opsize, d);
+            }
+            case 0xC0, 0xC1 -> { // Shift group 2, imm8
+                int width = op == 0xC0 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = K_SHIFT_IMM;
+                e.aluOp = e.reg & 7;
+                e.width = width;
+                e.imm = d.u8();
+            }
+            case 0xC2 -> { // RET imm16
+                e.kind = K_RET_IMM;
+                e.imm = d.u16();
+                e.width = stackWord();
+            }
+            case 0xC3 -> { // RET
+                e.kind = K_RET;
+                e.width = stackWord();
+            }
+            case 0xC6 -> { // MOV r/m8, imm8
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                if ((e.reg & 7) != 0) return;
+                e.kind = K_MOV_RM_IMM;
+                e.width = 1;
+                e.imm = d.u8();
+            }
+            case 0xC7 -> { // MOV r/m, imm
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                if ((e.reg & 7) != 0) return;
+                e.kind = K_MOV_RM_IMM;
+                e.width = opsize;
+                e.imm = readImm(opsize, d);
+            }
+            case 0xC9 -> { // LEAVE
+                e.kind = K_LEAVE;
+                e.width = stackWord();
+            }
+            case 0xD0, 0xD1, 0xD2, 0xD3 -> { // Shift group 2, 1 or CL
+                int width = (op & 1) == 0 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                e.kind = (op & 2) == 0 ? K_SHIFT_1 : K_SHIFT_CL;
+                e.aluOp = e.reg & 7;
+                e.width = width;
+            }
+            case 0xE0, 0xE1, 0xE2, 0xE3 -> { // LOOPNE / LOOPE / LOOP / JRCXZ
+                long rel = (byte) d.u8();
+                e.kind = K_LOOP;
+                e.aluOp = op;
+                e.nextPc = d.pos;
+                e.imm = d.pos + rel;
+                return;
+            }
+            case 0xE8 -> { // CALL rel32
+                long rel = (int) d.u32();
+                long target = d.pos + rel;
+                e.kind = K_CALL_REL;
+                e.nextPc = d.pos;
+                e.imm = mode32 ? target & MASK32 : target;
+                e.width = stackWord();
+                return;
+            }
+            case 0xE9 -> { // JMP rel32
+                long rel = (int) d.u32();
+                long target = d.pos + rel;
+                e.kind = K_JMP_REL;
+                e.nextPc = d.pos;
+                e.imm = mode32 ? target & MASK32 : target;
+                return;
+            }
+            case 0xCD -> { // INT imm8 (32-bit Linux system calls)
+                int vector = d.u8();
+                if (!mode32 || vector != 0x80) return;
+                e.kind = K_INT80;
+                e.nextPc = d.pos;
+                return;
+            }
+            case 0xEB -> { // JMP rel8
+                long rel = (byte) d.u8();
+                e.kind = K_JMP_REL;
+                e.nextPc = d.pos;
+                e.imm = d.pos + rel;
+                return;
+            }
+            case 0xF6, 0xF7 -> { // Group 3
+                int width = op == 0xF6 ? 1 : opsize;
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                int group = e.reg & 7;
+                if (group <= 1) {
+                    e.kind = K_TEST_RM_IMM;
+                    e.width = width;
+                    e.imm = readImm(width, d);
+                } else {
+                    e.kind = K_GROUP3;
+                    e.aluOp = group;
+                    e.width = width;
+                }
+            }
+            case 0xFE -> { // Group 4: INC/DEC r/m8
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                int group = e.reg & 7;
+                if (group > 1) return;
+                e.kind = K_INCDEC;
+                e.aluOp = group;
+                e.width = 1;
+            }
+            case 0xFF -> { // Group 5
+                decodeOperandInto(d, rexLocal, addr32Local, e);
+                int group = e.reg & 7;
+                switch (group) {
+                    case 0, 1 -> {
+                        e.kind = K_INCDEC;
+                        e.aluOp = group;
+                        e.width = opsize;
+                    }
+                    case 2 -> {
+                        e.kind = K_CALL_RM;
+                        e.width = stackWord();
+                    }
+                    case 4 -> {
+                        e.kind = K_JMP_RM;
+                        e.width = stackWord();
+                    }
+                    case 6 -> {
+                        e.kind = K_PUSH_RM;
+                        e.width = stackWord();
+                    }
+                    default -> {
+                        return;
+                    }
+                }
+            }
+            default -> {
+                return;
+            }
+        }
+        e.nextPc = d.pos;
+    }
+
+    private void decode0F(Decoder d, Decoded e, int rexBits, boolean opsize16, boolean addr32Local) {
+        int op2 = d.u8();
+        int width = (rexBits & 8) != 0 ? 8 : opsize16 ? 2 : 4;
+        e.width = width;
+        if (op2 == 0x05) {
+            if (mode32) return;
+            e.kind = K_SYSCALL;
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op2 == 0x1F) { // multi-byte NOP
+            decodeOperandInto(d, rexBits, addr32Local, e);
+            e.kind = K_NOP;
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op2 == 0x1E) { // ENDBR64 / ENDBR32
+            int m = d.u8();
+            if (m == 0xFA || m == 0xFB) {
+                e.kind = K_NOP;
+                e.nextPc = d.pos;
+            }
+            return;
+        }
+        if (op2 >= 0x80 && op2 <= 0x8F) { // Jcc rel32
+            long rel = (int) d.u32();
+            e.kind = K_JCC_REL;
+            e.aluOp = op2 & 0xF;
+            e.nextPc = d.pos;
+            e.imm = d.pos + rel;
+            return;
+        }
+        if (op2 >= 0x90 && op2 <= 0x9F) { // SETcc r/m8
+            decodeOperandInto(d, rexBits, addr32Local, e);
+            e.kind = K_SETCC;
+            e.aluOp = op2 & 0xF;
+            e.width = 1;
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op2 >= 0x40 && op2 <= 0x4F) { // CMOVcc r, r/m
+            decodeOperandInto(d, rexBits, addr32Local, e);
+            e.kind = K_CMOVCC;
+            e.aluOp = op2 & 0xF;
+            e.width = width;
+            e.nextPc = d.pos;
+            return;
+        }
+        if (op2 >= 0xC8 && op2 <= 0xCF) { // BSWAP r32/r64
+            e.kind = K_BSWAP;
+            e.reg = (op2 & 7) | ((rexBits & 1) != 0 ? 8 : 0);
+            e.width = mode32 ? 4 : (rexBits & 8) != 0 ? 8 : 4;
+            e.nextPc = d.pos;
+            return;
+        }
+        switch (op2) {
+            case 0xAF -> { // IMUL r, r/m
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                e.kind = K_IMUL_R_RM;
+                e.width = width;
+            }
+            case 0xB6, 0xB7, 0xBE, 0xBF -> { // MOVZX / MOVSX
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                e.kind = K_MOVZX_SX;
+                e.aluOp = op2;
+                e.width = width;
+            }
+            case 0xBC, 0xBD -> { // BSF / BSR
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                e.kind = K_BSF_BSR;
+                e.aluOp = op2;
+                e.width = width;
+            }
+            case 0xA3, 0xAB, 0xB3, 0xBB -> { // BT / BTS / BTR / BTC r/m, r
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                if (e.hasMem) return;
+                e.kind = K_BT;
+                e.aluOp = op2;
+                e.width = width;
+            }
+            case 0xBA -> { // BT / BTS / BTR / BTC r/m, immediate
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                if (e.hasMem) return;
+                if ((e.reg & 7) < 4) return;
+                e.kind = K_BT_IMM;
+                e.imm = d.u8() & ((width * 8) - 1);
+                e.width = width;
+            }
+            default -> {
+                return;
+            }
+        }
+        e.nextPc = d.pos;
+    }
+
+    private void executeDecoded(Decoded e) {
+        rexPresent = e.rexPresentByte;
+        switch (e.kind) {
+            case K_NOP -> pc = e.nextPc;
+            case K_MOV_RM_R -> {
+                writeOperand(e, e.width, readReg(e.reg, e.width));
+                pc = e.nextPc;
+            }
+            case K_MOV_R_RM -> {
+                writeReg(e.reg, e.width, readOperand(e, e.width));
+                pc = e.nextPc;
+            }
+            case K_ALU_RM_R -> {
+                int width = e.width;
+                long left = readOperand(e, width);
+                long result = alu(e.aluOp, left, readReg(e.reg, width), width);
+                if (e.aluOp != 7) writeOperand(e, width, result);
+                pc = e.nextPc;
+            }
+            case K_ALU_R_RM -> {
+                int width = e.width;
+                long right = readOperand(e, width);
+                long result = alu(e.aluOp, readReg(e.reg, width), right, width);
+                if (e.aluOp != 7) writeReg(e.reg, width, result);
+                pc = e.nextPc;
+            }
+            case K_ALU_R_IMM -> {
+                int width = e.width;
+                long left = readOperand(e, width);
+                long result = alu(e.aluOp, left, e.imm, width);
+                if (e.aluOp != 7) writeOperand(e, width, result);
+                pc = e.nextPc;
+            }
+            case K_ALU_ACC_IMM -> {
+                int width = e.width;
+                long result = alu(e.aluOp, readReg(RAX, width), e.imm, width);
+                if (e.aluOp != 7) writeReg(RAX, width, result);
+                pc = e.nextPc;
+            }
+            case K_TEST_RM_R -> {
+                int width = e.width;
+                long left = readOperand(e, width);
+                testValue(left, readReg(e.reg, width), width);
+                pc = e.nextPc;
+            }
+            case K_TEST_RM_IMM -> {
+                int width = e.width;
+                long left = readOperand(e, width);
+                testValue(left, e.imm, width);
+                pc = e.nextPc;
+            }
+            case K_TEST_ACC_IMM -> {
+                testValue(readReg(RAX, e.width), e.imm, e.width);
+                pc = e.nextPc;
+            }
+            case K_MOV_R_IMM -> {
+                writeReg(e.reg, e.width, e.imm);
+                pc = e.nextPc;
+            }
+            case K_MOV_R8_IMM -> {
+                writeReg(e.reg, 1, e.imm);
+                pc = e.nextPc;
+            }
+            case K_MOV_RM_IMM -> {
+                writeOperand(e, e.width, e.imm);
+                pc = e.nextPc;
+            }
+            case K_LEA -> {
+                writeReg(e.reg, e.width, resolveDecodedAddress(e));
+                pc = e.nextPc;
+            }
+            case K_INCDEC -> {
+                int width = e.width;
+                long value = readOperand(e, width);
+                writeOperand(e, width, incDec(value, width, e.aluOp != 0));
+                pc = e.nextPc;
+            }
+            case K_PUSH_R -> {
+                push(readReg(e.reg, e.width));
+                pc = e.nextPc;
+            }
+            case K_POP_R -> {
+                writeReg(e.reg, e.width, pop());
+                pc = e.nextPc;
+            }
+            case K_PUSH_IMM -> {
+                push(e.imm);
+                pc = e.nextPc;
+            }
+            case K_PUSH_RM -> {
+                push(readOperand(e, e.width));
+                pc = e.nextPc;
+            }
+            case K_POP_RM -> {
+                long value = pop();
+                writeOperand(e, e.width, value);
+                pc = e.nextPc;
+            }
+            case K_CALL_REL -> {
+                push(e.nextPc);
+                pc = e.imm;
+            }
+            case K_CALL_RM -> {
+                long target = readOperand(e, e.width);
+                push(e.nextPc);
+                pc = target;
+            }
+            case K_JMP_REL -> pc = e.imm;
+            case K_JMP_RM -> pc = readOperand(e, e.width);
+            case K_JCC_REL -> pc = jcc(e.aluOp) ? e.imm : e.nextPc;
+            case K_RET -> pc = pop();
+            case K_RET_IMM -> {
+                long target = pop();
+                regs[RSP] = (regs[RSP] + e.imm) & (mode32 ? MASK32 : -1L);
+                pc = target;
+            }
+            case K_LEAVE -> {
+                regs[RSP] = mode32 ? regs[RBP] & MASK32 : regs[RBP];
+                writeReg(RBP, e.width, pop());
+                pc = e.nextPc;
+            }
+            case K_SHIFT_IMM, K_SHIFT_CL, K_SHIFT_1 -> {
+                int width = e.width;
+                long value = readOperand(e, width);
+                int count = e.kind == K_SHIFT_IMM ? (int) e.imm
+                        : e.kind == K_SHIFT_CL ? (int) (regs[RCX] & 0xFF) : 1;
+                writeOperand(e, width, shift(e.aluOp, width, value, count));
+                pc = e.nextPc;
+            }
+            case K_IMUL_R_RM -> {
+                int width = e.width;
+                writeReg(e.reg, width, imulTwo(readReg(e.reg, width), readOperand(e, width), width));
+                pc = e.nextPc;
+            }
+            case K_IMUL_R_RM_IMM -> {
+                int width = e.width;
+                writeReg(e.reg, width, imulThree(readOperand(e, width), e.imm, 1, width));
+                pc = e.nextPc;
+            }
+            case K_GROUP3 -> {
+                int width = e.width;
+                long value = readOperand(e, width);
+                switch (e.aluOp) {
+                    case 2 -> writeOperand(e, width, ~value);
+                    case 3 -> writeOperand(e, width, alu(5, 0, value, width));
+                    case 4 -> multiplyOne(width, value, false);
+                    case 5 -> multiplyOne(width, value, true);
+                    case 6 -> divide(width, value, false);
+                    default -> divide(width, value, true);
+                }
+                pc = e.nextPc;
+            }
+            case K_MOVZX_SX -> {
+                int sourceWidth = (e.aluOp == 0xB6 || e.aluOp == 0xBE) ? 1 : 2;
+                long value = readOperand(e, sourceWidth);
+                if (e.aluOp == 0xBE) {
+                    value = (byte) value;
+                } else if (e.aluOp == 0xBF) {
+                    value = (short) value;
+                }
+                writeReg(e.reg, e.width, value);
+                pc = e.nextPc;
+            }
+            case K_MOVSXD -> {
+                long value = (int) readOperand(e, 4);
+                writeReg(e.reg, e.width, value);
+                pc = e.nextPc;
+            }
+            case K_SETCC -> {
+                writeOperand(e, 1, jcc(e.aluOp) ? 1 : 0);
+                pc = e.nextPc;
+            }
+            case K_CMOVCC -> {
+                if (jcc(e.aluOp)) {
+                    writeReg(e.reg, e.width, readOperand(e, e.width));
+                }
+                pc = e.nextPc;
+            }
+            case K_SYSCALL -> {
+                long result = syscalls.dispatch(Arch.X86_64, regs[RAX],
+                        regs[RDI], regs[RSI], regs[RDX], regs[10], regs[8], regs[9]);
+                regs[RAX] = result;
+                regs[RCX] = e.nextPc;
+                regs[11] = flagsWord();
+                pc = e.nextPc;
+            }
+            case K_INT80 -> {
+                long result = syscalls.dispatch(Arch.X86_32, regs[RAX] & MASK32,
+                        regs[3], regs[RCX], regs[RDX], regs[RSI], regs[RDI], regs[RBP]);
+                writeReg(RAX, 4, result);
+                pc = e.nextPc;
+            }
+            case K_EXTEND_RAX -> {
+                if (e.aluOp == 8) {
+                    regs[RAX] = (int) regs[RAX];
+                } else if (e.aluOp == 2) {
+                    writeReg(RAX, 2, (byte) regs[RAX]);
+                } else {
+                    writeReg(RAX, 4, (short) regs[RAX]);
+                }
+                pc = e.nextPc;
+            }
+            case K_CQO -> {
+                if (e.aluOp == 8) {
+                    regs[RDX] = regs[RAX] >> 63;
+                } else if (e.aluOp == 2) {
+                    writeReg(RDX, 2, ((short) regs[RAX]) >> 15);
+                } else {
+                    writeReg(RDX, 4, ((int) regs[RAX]) >> 31);
+                }
+                pc = e.nextPc;
+            }
+            case K_LOOP -> {
+                boolean take;
+                if (e.aluOp == 0xE3) {
+                    take = readReg(RCX, mode32 ? 4 : 8) == 0;
+                } else {
+                    long count = readReg(RCX, mode32 ? 4 : 8) - 1;
+                    writeReg(RCX, mode32 ? 4 : 8, count);
+                    boolean notZero = count != 0;
+                    take = switch (e.aluOp) {
+                        case 0xE0 -> notZero && !zf;
+                        case 0xE1 -> notZero && zf;
+                        default -> notZero;
                     };
-                    long source = readReg(rm, sourceWidth);
-                    long value = (op2 == 0xBE || op2 == 0xBF)
-                            ? sx(source, sourceWidth * 8) : source;
-                    writeReg(reg, extWidth, value);
                 }
-                pc = at + p;
-                return true;
+                pc = take ? e.imm : e.nextPc;
             }
-        }
-        if ((op == 0x63 && !mode32) || op == 0x84 || op == 0x85) {
-            int modrm = codeByte(at, p++, cachedBytes);
-            if ((modrm >>> 6) != 3) return false;
-            int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
-            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            if (op == 0x84) rexPresent = localRexPresent;
-            if (op == 0x63) {
-                long value = (int) readReg(rm, 4);
-                writeReg(reg, (!mode32 && (localRex & 8) != 0) ? 8 : 4, value);
-            } else {
-                int testWidth = op == 0x84 ? 1 : ((!mode32 && (localRex & 8) != 0) ? 8 : 4);
-                testValue(readReg(rm, testWidth), readReg(reg, testWidth), testWidth);
+            case K_XCHG_R -> {
+                int width = e.width;
+                long a = readReg(RAX, width);
+                long b = readReg(e.reg, width);
+                writeReg(RAX, width, b);
+                writeReg(e.reg, width, a);
+                pc = e.nextPc;
             }
-            pc = at + p;
-            return true;
-        }
-        if (op == 0x04 || op == 0x05 || op == 0x0C || op == 0x0D
-                || op == 0x14 || op == 0x15 || op == 0x1C || op == 0x1D
-                || op == 0x24 || op == 0x25 || op == 0x2C || op == 0x2D
-                || op == 0x34 || op == 0x35 || op == 0x3C || op == 0x3D) {
-            int aluOp = op >>> 3;
-            int aluWidth = (op & 1) == 0 ? 1 : width;
-            long immediate;
-            if (aluWidth == 1) {
-                immediate = codeByte(at, p++, cachedBytes);
-            } else if (aluWidth == 8) {
-                immediate = (int) codeInt(at, p, cachedBytes);
-                p += 4;
-            } else {
-                immediate = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
-                p += 4;
+            case K_XCHG_RM_R -> {
+                int width = e.width;
+                long a = readOperand(e, width);
+                long b = readReg(e.reg, width);
+                writeOperand(e, width, b);
+                writeReg(e.reg, width, a);
+                pc = e.nextPc;
             }
-            long result = alu(aluOp, readReg(RAX, aluWidth), immediate, aluWidth);
-            if (aluOp != 7) writeReg(RAX, aluWidth, result);
-            pc = at + p;
-            return true;
-        }
-        if (op == 0x89 || op == 0x8B || (op >= 0x01 && op <= 0x03)
-                || (op >= 0x29 && op <= 0x2B) || (op >= 0x31 && op <= 0x33)
-                || (op >= 0x39 && op <= 0x3B)) {
-            int modrm = codeByte(at, p++, cachedBytes);
-            if ((modrm >>> 6) != 3) return false;
-            int reg = ((modrm >>> 3) & 7) | ((localRex & 4) != 0 ? 8 : 0);
-            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            if ((op & 1) == 0) rexPresent = localRexPresent;
-            if (op == 0x89) {
-                writeReg(rm, width, readReg(reg, width));
-            } else if (op == 0x8B) {
-                writeReg(reg, width, readReg(rm, width));
-            } else {
-                int low = op & 7;
-                int aluOp = op >>> 3;
-                int aluWidth = (low == 0 || low == 2) ? 1 : width;
-                boolean destinationRm = low <= 1;
-                long left = destinationRm ? readReg(rm, aluWidth) : readReg(reg, aluWidth);
-                long right = destinationRm ? readReg(reg, aluWidth) : readReg(rm, aluWidth);
-                long result = alu(aluOp, left, right, aluWidth);
-                if (aluOp != 7) {
-                    if (destinationRm) writeReg(rm, aluWidth, result);
-                    else writeReg(reg, aluWidth, result);
+            case K_PUSH_FLAGS -> {
+                push(flagsWord());
+                pc = e.nextPc;
+            }
+            case K_POP_FLAGS -> {
+                setFlagsFromWord(pop());
+                pc = e.nextPc;
+            }
+            case K_BSWAP -> {
+                int width = e.width;
+                long value = readReg(e.reg, width);
+                long result = 0;
+                for (int i = 0; i < width; i++) {
+                    result |= ((value >>> (8 * i)) & 0xFF) << (8 * (width - 1 - i));
                 }
+                writeReg(e.reg, width, result);
+                pc = e.nextPc;
             }
-            pc = at + p;
-            return true;
-        }
-        if (op == 0x81 || op == 0x83) {
-            int modrm = codeByte(at, p++, cachedBytes);
-            if ((modrm >>> 6) != 3) return false;
-            int aluOp = (modrm >>> 3) & 7;
-            if (aluOp > 7) return false;
-            int rm = (modrm & 7) | ((localRex & 1) != 0 ? 8 : 0);
-            long imm;
-            if (op == 0x83) imm = (byte) codeByte(at, p++, cachedBytes);
-            else if (width == 8) {
-                imm = (int) codeInt(at, p, cachedBytes);
-                p += 4;
-            } else {
-                imm = codeInt(at, p, cachedBytes) & 0xFFFF_FFFFL;
-                p += 4;
+            case K_BSF_BSR -> {
+                long value = readOperand(e, e.width);
+                if (value == 0) {
+                    zf = true;
+                } else {
+                    zf = false;
+                    int index = e.aluOp == 0xBC ? Long.numberOfTrailingZeros(value)
+                            : 63 - Long.numberOfLeadingZeros(value);
+                    writeReg(e.reg, e.width, index);
+                }
+                pc = e.nextPc;
             }
-            long result = alu(aluOp, readReg(rm, width), imm, width);
-            if (aluOp != 7) writeReg(rm, width, result);
-            pc = at + p;
-            return true;
+            case K_BT -> {
+                int width = e.width;
+                int bits = width * 8;
+                long value = readReg(e.rmReg, width);
+                int bit = (int) (readReg(e.reg, width) & (bits - 1));
+                cf = ((value >>> bit) & 1) != 0;
+                if (e.aluOp == 0xAB) {
+                    writeReg(e.rmReg, width, value | (1L << bit));
+                } else if (e.aluOp == 0xB3) {
+                    writeReg(e.rmReg, width, value & ~(1L << bit));
+                } else if (e.aluOp == 0xBB) {
+                    writeReg(e.rmReg, width, value ^ (1L << bit));
+                }
+                pc = e.nextPc;
+            }
+            case K_BT_IMM -> {
+                int width = e.width;
+                int bit = (int) e.imm;
+                long value = readReg(e.rmReg, width);
+                cf = ((value >>> bit) & 1) != 0;
+                int group = e.reg & 7;
+                if (group == 5) {
+                    writeReg(e.rmReg, width, value | (1L << bit));
+                } else if (group == 6) {
+                    writeReg(e.rmReg, width, value & ~(1L << bit));
+                } else if (group == 7) {
+                    writeReg(e.rmReg, width, value ^ (1L << bit));
+                }
+                pc = e.nextPc;
+            }
+            default -> throw new IllegalStateException();
         }
-        return false;
-    }
-
-    private int codeByte(long at, int offset, byte[] cachedBytes) {
-        return cachedBytes != null ? cachedBytes[offset] & 0xFF : memory.read8(at + offset);
-    }
-
-    private int codeInt(long at, int offset, byte[] cachedBytes) {
-        return codeByte(at, offset, cachedBytes) | codeByte(at, offset + 1, cachedBytes) << 8
-                | codeByte(at, offset + 2, cachedBytes) << 16 | codeByte(at, offset + 3, cachedBytes) << 24;
-    }
-
-    private long codeLong(long at, int offset, byte[] cachedBytes) {
-        return (codeInt(at, offset, cachedBytes) & 0xFFFF_FFFFL)
-                | ((long) codeInt(at, offset + 4, cachedBytes) << 32);
     }
 
     private long readRM(RM rm, int width, Decoder d) {
@@ -1002,6 +1700,36 @@ public final class X86Cpu extends AbstractCpu {
     @Override
     public void step() {
         long at = mode32 ? pc & MASK32 : pc;
+        long codeVersion = memory.codeVersion(at);
+        if (codeVersion >= 0) {
+            int slot = (int) (at >>> 1) & (DECODE_CACHE_SIZE - 1);
+            Decoded e = decodeCache[slot];
+            if (e != null && e.address == at && e.version == codeVersion) {
+                if (e.kind == K_FALLBACK) {
+                    stepGeneric(at);
+                } else {
+                    executeDecoded(e);
+                }
+                return;
+            }
+            if (e == null) {
+                e = new Decoded();
+                decodeCache[slot] = e;
+            }
+            decodeInstruction(at, e);
+            e.address = at;
+            e.version = codeVersion;
+            if (e.kind == K_FALLBACK) {
+                stepGeneric(at);
+            } else {
+                executeDecoded(e);
+            }
+            return;
+        }
+        stepGeneric(at);
+    }
+
+    private void stepGeneric(long at) {
         addr32 = mode32;
         rex = 0;
         rexPresent = false;
@@ -1018,7 +1746,6 @@ public final class X86Cpu extends AbstractCpu {
             instructionCachePc[cacheSlot] = at;
             instructionCacheVersion[cacheSlot] = codeVersion;
         }
-        if (tryFastRegisterInstruction(at, cachedBytes)) return;
         Decoder d = decoder;
         d.reset(at, cachedBytes);
         boolean opsize16 = false;
