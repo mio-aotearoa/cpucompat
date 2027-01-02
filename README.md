@@ -599,6 +599,8 @@ src/test/native/            sources of the QEMU-checked test programs
 src/test/resources/torture/ prebuilt test programs and their QEMU output
 scripts/gen-torture-tests.sh rebuilds those programs and the recorded output
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
+src/test/native/linux-boot/ kernel options and init program of the Linux boot test
+scripts/build-linux-boot-fixture.sh builds that kernel and its initramfs in target/linux-boot
 scripts/benchmark.sh       builds and compares the integer benchmark
 scripts/benchmark-report.py builds CoreMark and writes benchmarks/RESULTS.md
 benchmarks/RESULTS.md      generated CoreMark results table
@@ -625,6 +627,10 @@ The test suite checks:
   for x86, ARM, AArch64, and PowerPC, and random Xtensa programs. They are
   prebuilt; `scripts/gen-torture-tests.sh` rebuilds them with Zig and QEMU. Each
   program runs once in the interpreter and once with regions,
+- a Linux 6.12 boot in RISC-V full-system mode: the kernel must reach user space,
+  where an init program checks paging, fork, pipes, timers, preemption, SIGSEGV
+  and procfs, and then powers the machine off. The kernel is not checked in: run
+  `scripts/build-linux-boot-fixture.sh` once on Linux, or the test is skipped,
 - exact step limits, self-modifying code and faults inside regions,
 - direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
   `push`/`pop`, 128-bit RISC-V wraparound, PowerPC 64 in both byte orders,
@@ -654,7 +660,10 @@ The C fixtures use inline system call assembly, so they need no libc.
 
 ## Scope and limitations
 
-- Single-threaded, user-mode only. No kernel, no signals, no threads.
+- Single-threaded. User mode has no kernel, no signals and no threads.
+- Full-system mode (`-kernel`) exists for RISC-V 64 only: one RV64IMAC hart with
+  Sv39, built-in SBI firmware, a CLINT and an output-only UART. It has no FPU, no
+  external interrupt controller and no disk or network.
 - Static executables only. Dynamic linking and libc startup are out of scope.
 - Unsupported instructions raise a clear diagnostic with the instruction word
   and program counter.

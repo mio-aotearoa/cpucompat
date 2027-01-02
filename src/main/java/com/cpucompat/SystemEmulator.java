@@ -11,8 +11,6 @@ import java.io.File;
 import java.io.IOException;
 import java.io.PrintStream;
 import java.nio.file.Files;
-import java.util.ArrayList;
-import java.util.List;
 
 public final class SystemEmulator {
     private SystemEmulator() {}
@@ -34,7 +32,7 @@ public final class SystemEmulator {
             else if (a.equals("-append")) { append = args[++i]; }
             else if (a.equals("-m")) { memMB = Long.parseLong(args[++i]); }
             else if (a.equals("--max-steps")) { maxSteps = Long.parseLong(args[++i]); }
-            else if (a.equals("-nographic")) { /* default */ }
+            else if (a.equals("-nographic") || a.equals("--system")) { /* default */ }
             else if (a.startsWith("-")) { /* ignore */ if (i+1 < args.length && !args[i+1].startsWith("-")) i++; }
             else { if (kernel == null) kernel = a; }
         }
@@ -70,37 +68,22 @@ public final class SystemEmulator {
             memory.writeBytes(entry, kernelBytes);
         }
 
-        // initrd
+        // The device tree goes near the top of RAM and the initrd right below it.
+        long dtbAddr = ramBase + memSize - 0x200000;
         long initrdStart = 0, initrdEnd = 0;
         if (initrdPath != null) {
             byte[] initrd = Files.readAllBytes(new File(initrdPath).toPath());
-            initrdStart = ramBase + memSize - initrd.length - 0x100000;
-            initrdStart &= ~0xFFF;
+            initrdStart = Memory.alignDown(dtbAddr - initrd.length);
             memory.writeBytes(initrdStart, initrd);
             initrdEnd = initrdStart + initrd.length;
         }
+        byte[] dtb = dtbPath != null ? Files.readAllBytes(new File(dtbPath).toPath())
+                : generateDtb(ramBase, memSize, append, initrdStart, initrdEnd);
+        memory.writeBytes(dtbAddr, dtb);
 
-        // DTB
-        long dtbAddr;
-        if (dtbPath != null) {
-            byte[] dtb = Files.readAllBytes(new File(dtbPath).toPath());
-            dtbAddr = ramBase + memSize - 0x200000;
-            memory.writeBytes(dtbAddr, dtb);
-        } else {
-            dtbAddr = ramBase + memSize - 0x200000;
-            byte[] dtb = generateDtb(memSize, append, initrdStart, initrdEnd);
-            memory.writeBytes(dtbAddr, dtb);
-        }
-
-        // BIOS/firmware: if provided load at 0x80000000? We'll ignore and start in S-mode directly.
-        // Set up CPU
-        RiscvSystemCpu cpu = new RiscvSystemCpu(memory, out, err, (int)memSize);
-        long stackTop = ramBase + memSize - 0x100000;
-        cpu.init(entry, stackTop);
-        // start in S-mode: set mode via mstatus? CPU init sets M-mode. We need S-mode. 
-        // Set pc=entry, mode=S: use reflection? Add a method. We'll call cpu.enterSupervisorMode(entry, dtbAddr, stackTop)
-        // Instead, simulate M-mode firmware: set mepc=entry, mstatus.MPP=S, then MRET. We'll just set fields via a helper.
-        cpu.startInSupervisorMode(entry, dtbAddr, stackTop);
+        // The emulator is the SBI firmware, so -bios is ignored and the kernel starts in S mode.
+        RiscvSystemCpu cpu = new RiscvSystemCpu(memory, out);
+        cpu.startInSupervisorMode(entry, dtbAddr, ramBase + memSize - 0x100000);
 
         // Run
         long steps = 0;
@@ -115,39 +98,25 @@ public final class SystemEmulator {
         return cpu.exitCode();
     }
 
-    public static void startInSupervisorModeHelper() {}
-
-    // DTB generation minimal
-    private static byte[] generateDtb(long memSize, String bootargs, long initrdStart, long initrdEnd) {
-        // Build FDT manually.
-        List<Byte> struct = new ArrayList<>();
-        List<Byte> strings = new ArrayList<>();
-        // We'll use a simple approach: use a byte buffer.
-        java.io.ByteArrayOutputStream sb = new java.io.ByteArrayOutputStream();
-        java.io.ByteArrayOutputStream st = new java.io.ByteArrayOutputStream();
-        // helper to intern string
-        java.util.Map<String,Integer> strOff = new java.util.HashMap<>();
-        // We'll just write property names inline and record offsets.
-        // This is complex; instead generate a very minimal DTB using a template? 
-        // For now, return a minimal valid FDT with root node and memory.
-        // Use a small FDT builder.
+    /** Describes the machine that {@link RiscvSystemCpu} emulates. */
+    private static byte[] generateDtb(long ramBase, long memSize, String bootargs, long initrdStart, long initrdEnd) {
+        int cpuInterruptController = 1; // phandle
         FdtBuilder b = new FdtBuilder();
         b.beginNode("");
-        b.propString("#address-cells", null); // placeholder
-        // We'll implement properties as u32
         b.propU32("#address-cells", 2);
         b.propU32("#size-cells", 2);
         b.propString("compatible", "riscv-virtio");
-        b.propString("model", "riscv-virtio,qemu");
-        // chosen
+        b.propString("model", "cpucompat,riscv-system");
+
         b.beginNode("chosen");
         b.propString("bootargs", bootargs);
+        b.propString("stdout-path", "/soc/uart@10010000");
         if (initrdStart != 0) {
             b.propU64("linux,initrd-start", initrdStart);
             b.propU64("linux,initrd-end", initrdEnd);
         }
         b.endNode();
-        // cpus
+
         b.beginNode("cpus");
         b.propU32("#address-cells", 1);
         b.propU32("#size-cells", 0);
@@ -157,17 +126,24 @@ public final class SystemEmulator {
         b.propU32("reg", 0);
         b.propString("status", "okay");
         b.propString("compatible", "riscv");
-        b.propString("riscv,isa", "rv64imac");
-        b.propU32("phandle", 1);
+        b.propString("riscv,isa", "rv64imac_zicsr_zifencei");
+        b.propString("riscv,isa-base", "rv64i");
+        b.propStringList("riscv,isa-extensions", "i", "m", "a", "c", "zicntr", "zicsr", "zifencei");
+        b.propString("mmu-type", "riscv,sv39");
+        b.beginNode("interrupt-controller");
+        b.propU32("#interrupt-cells", 1);
+        b.propEmpty("interrupt-controller");
+        b.propString("compatible", "riscv,cpu-intc");
+        b.propU32("phandle", cpuInterruptController);
         b.endNode();
         b.endNode();
-        // memory
+        b.endNode();
+
         b.beginNode("memory@80000000");
         b.propString("device_type", "memory");
-        // reg = <0x0 0x80000000 0x0 memSize>
-        b.propU32Array("reg", new int[]{0, (int)(0x80000000L>>>32), (int)0x80000000L, (int)(memSize>>>32), (int)(memSize & 0xFFFFFFFFL)});
+        b.propU32Array("reg", region(ramBase, memSize));
         b.endNode();
-        // soc
+
         b.beginNode("soc");
         b.propU32("#address-cells", 2);
         b.propU32("#size-cells", 2);
@@ -175,17 +151,23 @@ public final class SystemEmulator {
         b.propEmpty("ranges");
         b.beginNode("clint@2000000");
         b.propString("compatible", "riscv,clint0");
-        b.propU32Array("reg", new int[]{0, 0x02000000, 0, 0x10000});
-        b.propU32Array("interrupts-extended", new int[]{1, 3, 1, 7});
+        b.propU32Array("reg", region(0x02000000L, 0x10000));
+        b.propU32Array("interrupts-extended",
+                new int[]{cpuInterruptController, 3, cpuInterruptController, 7});
         b.endNode();
         b.beginNode("uart@10010000");
         b.propString("compatible", "ns16550a");
-        b.propU32Array("reg", new int[]{0, 0x10010000, 0, 0x100});
+        b.propU32Array("reg", region(0x10010000L, 0x100));
         b.propU32("clock-frequency", 1843200);
         b.propU32("reg-shift", 0);
         b.endNode();
         b.endNode();
         b.endNode();
         return b.finish();
+    }
+
+    /** A "reg" entry with two address cells and two size cells. */
+    private static int[] region(long address, long size) {
+        return new int[]{(int) (address >>> 32), (int) address, (int) (size >>> 32), (int) size};
     }
 }

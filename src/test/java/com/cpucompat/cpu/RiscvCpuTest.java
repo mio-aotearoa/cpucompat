@@ -92,4 +92,28 @@ class RiscvCpuTest {
         assertEquals(36, cpu.register(9));
         assertEquals(STACK + 0x8000 - 16, cpu.register(2));
     }
+
+    /** Pairs of a compressed instruction and the 32-bit encoding that LLVM gives for it. */
+    @Test
+    void expandsCompressedInstructions() {
+        long[][] pairs = {
+            {0x1101, 0xFE010113L}, // c.addi sp, -32
+            {0x7139, 0xFC010113L}, // c.addi16sp sp, -64
+            {0x0808, 0x01010513L}, // c.addi4spn a0, sp, 16
+            {0x6588, 0x0085B503L}, // c.ld a0, 8(a1)
+            {0xC1C8, 0x00A5A223L}, // c.sw a0, 4(a1)
+            {0x70E2, 0x03813083L}, // c.ldsp ra, 56(sp)
+            {0xFC06, 0x02113C23L}, // c.sdsp ra, 56(sp)
+            {0x757D, 0xFFFFF537L}, // c.lui a0, 0xfffff
+            {0x8D0D, 0x40B50533L}, // c.sub a0, a1
+            {0x9D2D, 0x00B5053BL}, // c.addw a0, a1
+            {0x8082, 0x00008067L}, // c.jr ra
+            {0x0000, 0}, // illegal
+        };
+        for (long[] pair : pairs) {
+            assertEquals(Long.toHexString(pair[1]),
+                    Long.toHexString(RiscvCpu.expandCompressed((int) pair[0], 0)),
+                    "0x" + Long.toHexString(pair[0]));
+        }
+    }
 }

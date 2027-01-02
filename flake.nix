@@ -98,6 +98,29 @@
         '';
       });
 
+      # Tools for scripts/build-linux-boot-fixture.sh. The unwrapped clang can target RISC-V.
+      devShells = nixpkgs.lib.genAttrs (builtins.filter (nixpkgs.lib.hasSuffix "-linux") systems) (
+        system:
+        let
+          pkgs = import nixpkgs { inherit system; };
+        in
+        {
+          linuxBoot = pkgs.mkShell {
+            packages = [
+              pkgs.llvmPackages.clang-unwrapped
+              pkgs.llvmPackages.lld
+              pkgs.llvmPackages.llvm
+              pkgs.flex
+              pkgs.bison
+              pkgs.bc
+              pkgs.perl
+              pkgs.curl
+              pkgs.xz
+            ];
+          };
+        }
+      );
+
       apps = nixpkgs.lib.genAttrs systems (system: {
         default = {
           type = "app";

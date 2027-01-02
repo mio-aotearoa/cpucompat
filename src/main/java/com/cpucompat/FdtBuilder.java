@@ -82,6 +82,9 @@ public final class FdtBuilder {
         struct.write(vb, 0, vb.length);
         align4(struct);
     }
+    public void propStringList(String name, String... values) {
+        propString(name, String.join("\0", values));
+    }
     public void propU32Array(String name, int[] values) {
         int no = internString(name);
         put32(struct, 3);
