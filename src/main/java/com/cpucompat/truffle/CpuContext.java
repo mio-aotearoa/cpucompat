@@ -95,52 +95,66 @@ public final class CpuContext {
         OptionValues options = env.getOptions();
         Memory memory = Memory.create(!options.get(CpuLanguage.SafeMemory));
         String rootPrefix = options.get(CpuLanguage.RootPrefix);
-        Program program = loadProgram(image, null, memory, rootPrefix);
-        LoadedElf elf = program.main;
+        Program program;
+        LoadedElf elf;
+        long maxSteps;
+        SyscallHandler syscalls;
+        AbstractCpu cpu;
+        try {
+            program = loadProgram(image, null, memory, rootPrefix);
+            elf = program.main;
+            maxSteps = options.get(CpuLanguage.MaxSteps);
+            boolean trace = options.get(CpuLanguage.Trace);
+            long stackPointer = prepareProcess(memory, program, options.get(CpuLanguage.GuestEnv));
 
-        long maxSteps = options.get(CpuLanguage.MaxSteps);
-        boolean trace = options.get(CpuLanguage.Trace);
-        long stackPointer = prepareProcess(memory, program, options.get(CpuLanguage.GuestEnv));
-
-        // RDNA 4 system call registers hold 32 bits; FDS has a fixed 16-bit memory map.
-        int syscallBits = switch (elf.arch()) {
-            case RDNA4 -> 32;
-            case FDS -> 16;
-            default -> elf.arch().addressBits();
-        };
-        SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
-                env.err(), trace, syscallBits, elf.darwin());
-        syscalls.setRootPrefix(rootPrefix);
-        AbstractCpu cpu = switch (elf.arch()) {
-            case X86_64 -> new X86Cpu(memory, syscalls, false);
-            case X86_32 -> new X86Cpu(memory, syscalls, true);
-            case AARCH64 -> new AArch64Cpu(memory, syscalls);
-            case ARM32 -> new ArmCpu(memory, syscalls);
-            case RISCV64 -> new RiscvCpu(memory, syscalls);
-            case RISCV32 -> new Riscv32Cpu(memory, syscalls);
-            case RISCV128 -> new Riscv128Cpu(memory, syscalls);
-            case PPC32 -> new PowerPcCpu(memory, syscalls);
-            case PPC64_BE -> new PowerPc64Cpu(memory, syscalls, false);
-            case PPC64_LE -> new PowerPc64Cpu(memory, syscalls, true);
-            case X86_16 -> new X86_16Cpu(memory, syscalls);
-            case XTENSA -> new XtensaCpu(memory, syscalls);
-            case PI32V2 -> new Pi32V2Cpu(memory, syscalls);
-            case RDNA4 -> new Rdna4Cpu(memory, syscalls);
-            case FDS -> new FdsCpu(memory, syscalls);
-        };
-        if (cpu instanceof SyscallHandler.ThreadPointer pointer) {
-            syscalls.setThreadPointer(pointer);
-        }
-        long startEntry = program.interpreter != null ? program.interpreter.entry() : elf.entry();
-        cpu.init(startEntry, stackPointer);
-        if (useRegions(options.get(CpuLanguage.Regions), cpu)) {
-            cpu.setRegions(new Regions(language, cpu, memory, options.get(CpuLanguage.RegionThreshold),
-                    !canCompile()));
+            // RDNA 4 system call registers hold 32 bits; FDS has a fixed 16-bit memory map.
+            int syscallBits = switch (elf.arch()) {
+                case RDNA4 -> 32;
+                case FDS -> 16;
+                default -> elf.arch().addressBits();
+            };
+            syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
+                    env.err(), trace, syscallBits, elf.darwin());
+            syscalls.setRootPrefix(rootPrefix);
+            cpu = switch (elf.arch()) {
+                case X86_64 -> new X86Cpu(memory, syscalls, false);
+                case X86_32 -> new X86Cpu(memory, syscalls, true);
+                case AARCH64 -> new AArch64Cpu(memory, syscalls);
+                case ARM32 -> new ArmCpu(memory, syscalls);
+                case RISCV64 -> new RiscvCpu(memory, syscalls);
+                case RISCV32 -> new Riscv32Cpu(memory, syscalls);
+                case RISCV128 -> new Riscv128Cpu(memory, syscalls);
+                case PPC32 -> new PowerPcCpu(memory, syscalls);
+                case PPC64_BE -> new PowerPc64Cpu(memory, syscalls, false);
+                case PPC64_LE -> new PowerPc64Cpu(memory, syscalls, true);
+                case X86_16 -> new X86_16Cpu(memory, syscalls);
+                case XTENSA -> new XtensaCpu(memory, syscalls);
+                case PI32V2 -> new Pi32V2Cpu(memory, syscalls);
+                case RDNA4 -> new Rdna4Cpu(memory, syscalls);
+                case FDS -> new FdsCpu(memory, syscalls);
+            };
+            if (cpu instanceof SyscallHandler.ThreadPointer pointer) {
+                syscalls.setThreadPointer(pointer);
+            }
+            long startEntry = program.interpreter != null ? program.interpreter.entry() : elf.entry();
+            cpu.init(startEntry, stackPointer);
+            if (useRegions(options.get(CpuLanguage.Regions), cpu)) {
+                cpu.setRegions(new Regions(language, cpu, memory, options.get(CpuLanguage.RegionThreshold),
+                        !canCompile()));
+            }
+        } catch (RuntimeException | Error e) {
+            memory.close();
+            throw e;
         }
         if (cpu.supportsRegions()) {
             machine = new Machine(image, program.interpreterBytes, memory, syscalls, cpu);
+            return runCpu(cpu, elf, maxSteps);
         }
-        return runCpu(cpu, elf, maxSteps);
+        try {
+            return runCpu(cpu, elf, maxSteps);
+        } finally {
+            memory.close();
+        }
     }
 
     /** Clears the guest state of the previous run and runs the same program again. */

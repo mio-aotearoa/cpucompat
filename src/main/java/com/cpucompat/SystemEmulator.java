@@ -55,50 +55,54 @@ public final class SystemEmulator {
                                 boolean safeMemory) throws IOException {
         long memSize = memMB * 1024 * 1024;
         Memory memory = Memory.create(!safeMemory);
-        long ramBase = 0x80000000L;
-        memory.mapRegion(ramBase, memSize);
+        try {
+            long ramBase = 0x80000000L;
+            memory.mapRegion(ramBase, memSize);
 
-        // Load kernel
-        byte[] kernelBytes = Files.readAllBytes(new File(kernelPath).toPath());
-        long entry;
-        boolean isElf = kernelBytes.length > 4 && kernelBytes[0]==0x7F && kernelBytes[1]=='E' && kernelBytes[2]=='L' && kernelBytes[3]=='F';
-        if (isElf) {
-            LoadedElf elf = ElfLoader.load(kernelBytes, memory);
-            entry = elf.entry();
-        } else {
-            entry = 0x80200000L;
-            // load raw at entry
-            memory.writeBytes(entry, kernelBytes);
-        }
-
-        // The device tree goes near the top of RAM and the initrd right below it.
-        long dtbAddr = ramBase + memSize - 0x200000;
-        long initrdStart = 0, initrdEnd = 0;
-        if (initrdPath != null) {
-            byte[] initrd = Files.readAllBytes(new File(initrdPath).toPath());
-            initrdStart = Memory.alignDown(dtbAddr - initrd.length);
-            memory.writeBytes(initrdStart, initrd);
-            initrdEnd = initrdStart + initrd.length;
-        }
-        byte[] dtb = dtbPath != null ? Files.readAllBytes(new File(dtbPath).toPath())
-                : generateDtb(ramBase, memSize, append, initrdStart, initrdEnd);
-        memory.writeBytes(dtbAddr, dtb);
-
-        // The emulator is the SBI firmware, so -bios is ignored and the kernel starts in S mode.
-        RiscvSystemCpu cpu = new RiscvSystemCpu(memory, out);
-        cpu.startInSupervisorMode(entry, dtbAddr, ramBase + memSize - 0x100000);
-
-        // Run
-        long steps = 0;
-        while (!cpu.halted()) {
-            if (maxSteps > 0 && steps >= maxSteps) {
-                err.println("instruction limit reached");
-                return 124;
+            // Load kernel
+            byte[] kernelBytes = Files.readAllBytes(new File(kernelPath).toPath());
+            long entry;
+            boolean isElf = kernelBytes.length > 4 && kernelBytes[0]==0x7F && kernelBytes[1]=='E' && kernelBytes[2]=='L' && kernelBytes[3]=='F';
+            if (isElf) {
+                LoadedElf elf = ElfLoader.load(kernelBytes, memory);
+                entry = elf.entry();
+            } else {
+                entry = 0x80200000L;
+                // load raw at entry
+                memory.writeBytes(entry, kernelBytes);
             }
-            cpu.step();
-            steps++;
+
+            // The device tree goes near the top of RAM and the initrd right below it.
+            long dtbAddr = ramBase + memSize - 0x200000;
+            long initrdStart = 0, initrdEnd = 0;
+            if (initrdPath != null) {
+                byte[] initrd = Files.readAllBytes(new File(initrdPath).toPath());
+                initrdStart = Memory.alignDown(dtbAddr - initrd.length);
+                memory.writeBytes(initrdStart, initrd);
+                initrdEnd = initrdStart + initrd.length;
+            }
+            byte[] dtb = dtbPath != null ? Files.readAllBytes(new File(dtbPath).toPath())
+                    : generateDtb(ramBase, memSize, append, initrdStart, initrdEnd);
+            memory.writeBytes(dtbAddr, dtb);
+
+            // The emulator is the SBI firmware, so -bios is ignored and the kernel starts in S mode.
+            RiscvSystemCpu cpu = new RiscvSystemCpu(memory, out);
+            cpu.startInSupervisorMode(entry, dtbAddr, ramBase + memSize - 0x100000);
+
+            // Run
+            long steps = 0;
+            while (!cpu.halted()) {
+                if (maxSteps > 0 && steps >= maxSteps) {
+                    err.println("instruction limit reached");
+                    return 124;
+                }
+                cpu.step();
+                steps++;
+            }
+            return cpu.exitCode();
+        } finally {
+            memory.close();
         }
-        return cpu.exitCode();
     }
 
     /** Describes the machine that {@link RiscvSystemCpu} emulates. */
