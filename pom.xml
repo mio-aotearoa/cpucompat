@@ -8,7 +8,7 @@
   <artifactId>cpucompat</artifactId>
   <version>0.1.0</version>
   <name>cpucompat</name>
-  <description>User-mode x86-64, AArch64 and RISC-V 64 interpreter on GraalVM Truffle</description>
+  <description>User-mode interpreter for x86, ARM, RISC-V, PowerPC and other instruction sets on GraalVM Truffle</description>
 
   <properties>
     <maven.compiler.release>21</maven.compiler.release>

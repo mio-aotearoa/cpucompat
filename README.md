@@ -155,16 +155,18 @@ Implemented:
 - `MOV`, `MOVSXD`, `MOVZX`, `MOVSX`, `LEA`, `XCHG`, `PUSH`, `POP`, `XCHG rAX`.
 - ALU operations `ADD`, `ADC`, `SUB`, `SBB`, `CMP`, `AND`, `OR`, `XOR`, `TEST`,
   `INC`, `DEC`, `NEG`, `NOT`.
-- Shifts and rotates (`ROL`, `ROR`, `SHL`, `SHR`, `SAR`) by immediate, 1, or
-  `CL`.
+- Shifts and rotates (`ROL`, `ROR`, `RCL`, `RCR`, `SHL`, `SHR`, `SAR`) by
+  immediate, 1, or `CL`, and the double shifts `SHLD` and `SHRD`.
+- String instructions (`MOVS`, `CMPS`, `STOS`, `LODS`, `SCAS`) with `REP`,
+  `REPE`, and `REPNE`, and `CLD`/`STD`/`CLC`/`STC`/`CMC`.
 - `MUL`, `IMUL` (one-, two-, and three-operand forms), `DIV`, `IDIV`.
 - `JMP`, `Jcc`, `LOOP`, `CALL`, `RET`, and stack frames with `LEAVE`.
 - `CMOVcc`, `SETcc`, `BSF`, `BSR`, `BSWAP`, `CQO`/`CDQ`/`CWD`, register bit
   tests (`BT`/`BTS`/`BTR`/`BTC`).
 - `SYSCALL`, and `ENDBR64`/`ENDBR32` and multi-byte `NOP` as no-ops.
 
-Not implemented: x87, SSE/AVX, atomics, string instructions (`MOVS`, `STOS`,
-`CMPS`, etc.), FS/GS segment bases (TLS), and general hardware exceptions.
+Not implemented: x87, SSE/AVX, atomics, FS/GS segment bases (TLS), and general
+hardware exceptions.
 An unsupported opcode stops execution with a diagnostic.
 
 ### x86-32
@@ -176,7 +178,7 @@ calls. REX prefixes do not apply. The same integer instruction subset as
 x86-64 is available, without 64-bit operands or `SYSCALL`.
 
 Not implemented: 16-bit addressing (`0x67` prefix in 32-bit mode),
-x87/SSE/AVX, atomics, string instructions, TLS, and hardware exceptions.
+x87/SSE/AVX, atomics, TLS, and hardware exceptions.
 
 ### AArch64
 
@@ -188,7 +190,10 @@ Implemented:
 - Move wide (`MOVN`, `MOVZ`, `MOVK`), bitfield (`SBFM`, `BFM`, `UBFM`, and
   aliases such as `UBFX`, `SBFX`, `LSL`, `LSR`, `ASR`).
 - `MADD`/`MSUB`, `SMULH`/`UMULH`, `SDIV`/`UDIV`, variable shifts.
-- Conditional select (`CSEL`, `CSINC`, `CSINV`, `CSNEG`).
+- `ADC`/`SBC`, `RBIT`, `REV`/`REV16`/`REV32`, `CLZ`, and `CLS`.
+- Conditional select (`CSEL`, `CSINC`, `CSINV`, `CSNEG`) and conditional
+  compare (`CCMP`, `CCMN`).
+- Hints and barriers (`NOP`, `BTI`, `DMB`, `DSB`, `ISB`) as no-ops.
 - Branches (`B`, `BL`, `B.cond`, `CBZ`, `CBNZ`, `TBZ`, `TBNZ`, `BR`, `BLR`,
   `RET`) and `ADR`/`ADRP`.
 - Integer loads and stores: unsigned offset, unscaled, pre-index, post-index,
@@ -207,16 +212,21 @@ A32 (ARM state) integer interpreter for ELF32 ARM executables. Implemented:
 - Data processing immediate and register forms (`AND`, `EOR`, `SUB`, `RSB`,
   `ADD`, `ADC`, `SBC`, `RSC`, `TST`, `TEQ`, `CMP`, `CMN`, `ORR`, `MOV`, `BIC`,
   `MVN`) with barrel-shifter immediates, shifts, and rotate-with-extend.
-- `MUL`/`MLA`, `UMULL`/`UMLAL`/`SMULL`/`SMLAL`, and `MOVW`/`MOVT`.
+- `MUL`/`MLA`/`MLS`, `UMULL`/`UMLAL`/`SMULL`/`SMLAL`/`UMAAL`, `SDIV`/`UDIV`, the
+  halfword and most-significant-word multiplies (`SMULxy`, `SMLAxy`, `SMULWy`,
+  `SMLAWy`, `SMLALxy`, `SMMUL`, `SMMLA`, `SMMLS`), and `MOVW`/`MOVT`.
+- `CLZ`, `RBIT`, `REV`/`REV16`/`REVSH`, bitfields, `PKHBT`/`PKHTB`, and the
+  saturating `QADD`/`QSUB`/`QDADD`/`QDSUB`/`SSAT`/`USAT` (without the Q flag).
+- `PLD`/`PLI` and the barriers `DMB`/`DSB`/`ISB` as no-ops.
 - `B`, `BL`, `BX`, `BLX`, and all conditional branches.
 - Loads and stores: word, byte, halfword, and signed byte/halfword, with
   immediate or register offset, pre/post indexing, and writeback.
 - `LDM`/`STM` (`PUSH`/`POP`) block transfers, extend instructions
-  (`SXTB`/`SXTH`/`UXTB`/`UXTH`), and `SVC` with the Linux ARM EABI convention.
+  (`SXTB`/`SXTH`/`UXTB`/`UXTH` and their `16` and add forms), and `SVC` with the Linux ARM EABI convention.
 
 Not implemented: Thumb/Thumb-2 instructions, floating point and NEON,
-atomics/exclusive accesses, DSP and media instructions, coprocessors, and
-hardware exceptions.
+atomics/exclusive accesses, the parallel (SIMD-in-register) media instructions,
+coprocessors, and hardware exceptions.
 
 ### PowerPC 32
 
@@ -228,26 +238,26 @@ Implemented:
   `rlwimi`, `rlwnm`).
 - `CMP`/`CMPL` and immediate compares, `BC`, `B`, `BL`, `BCLR`, `BCCTR`, and
   `CTR`-based loops (`bdnz`/`bdz`).
+- CR logical instructions (`crand`, `cror`, `crxor`, ...) and `mcrf`.
 - Loads and stores: word, byte, halfword, signed halfword, byte-swapped
-  variants, indexed forms, and update forms.
+  variants, indexed forms, update forms, and `lmw`/`stmw`.
 - Special registers `LR`, `CTR`, `XER`, `MFCR`/`MTCRF`, and `SC` with the
   Linux PowerPC system call convention.
 
 Not implemented in the 32-bit core: 64-bit and little-endian PowerPC (see
-PowerPC 64 below), floating point and AltiVec, CR logical instructions,
-atomics, and privileged state.
+PowerPC 64 below), floating point and AltiVec, atomics, and privileged state.
 
 ### PowerPC 64
 
 ELF64 PowerPC (`e_machine=21`) in both big-endian and little-endian byte
 order. Implemented: D-form arithmetic/logical immediates (`addi`, `addis`,
 `ori`, `oris`, `andi.`), 64-bit X-form integer arithmetic including
-`mulld`/`divd`, `std`/`ld` and word/byte/halfword loads and stores with
+`mulld`/`divd` and the carrying and high-multiply forms, the 32- and 64-bit
+shift and rotate/mask instructions, `isel`, CR logical instructions, `std`/`ld` and word/byte/halfword loads and stores with
 64-bit update forms, `CMP`/`CMPL` and `CMPD`/`CMPLD`, `B`/`BC`/`BCLR`/`BCCTR`,
 `MFCR`/`MTCRF`, and `SC` with the PowerPC 64 Linux system call convention.
 
-Not implemented: floating point and vector/VSX, CR logical instructions,
-atomics, hardware page table/privileged instructions, and full ISA coverage.
+Not implemented: floating point and vector/VSX, atomics, hardware page table/privileged instructions, and full ISA coverage.
 
 ### RISC-V 128
 
@@ -256,10 +266,11 @@ ELF64 with `e_machine=243` and bit `0x80` set in `e_flags` selects the
 for RV128 yet, so both values are this project's convention. Registers are
 128-bit `BigInteger` values; implemented: RV128I base integer instructions
 (arithmetic and logical operations, shifts up to 127 bits, 64-bit loads and
-stores, branches, `JAL`/`JALR`, `AUIPC`/`LUI`, `ECALL`, `WFI`, and CSR forms). System calls use the RISC-V Linux numbering with `a7`
+stores, branches, `JAL`/`JALR`, `AUIPC`/`LUI`, `ECALL`, `WFI`, and CSR forms) and 128-bit
+multiply and divide. System calls use the RISC-V Linux numbering with `a7`
 and arguments `a0`-`a5`.
 
-Not implemented: M/A/F/D/C extensions, standard toolchain support, and
+Not implemented: A/F/D/C extensions, standard toolchain support, and
 privileged state.
 
 ### 16-bit x86
@@ -277,7 +288,7 @@ ELF ABI. The format is a 16-byte header followed by raw machine code:
 The image is loaded into a flat 64 KiB address space; the stack starts at
 `0xFFF0`, and `INT 0x80` makes Linux system calls using the x86-32 numbering
 (`ax` = number, `bx`/`cx`/`dx` = arguments). Implemented: 16-bit and 8-bit
-integer ALU operations, `MOV`/`XCHG`/`LEA`/`PUSH`/`POP`, `INC`/`DEC`/`NEG`/`NOT`,
+integer ALU operations, `MOV`/`XCHG`/`LEA`/`PUSH`/`POP`/`LEAVE`, `LOOPcc`/`JCXZ`, `INC`/`DEC`/`NEG`/`NOT`,
 `MUL`/`IMUL`/`DIV`/`IDIV`, shifts, `JMP`/`Jcc`/`CALL`/`RET`, and `INT 0x80`.
 
 Not implemented: real-mode segmentation/boot sector, 32-bit operand prefixes,
@@ -301,7 +312,8 @@ System calls use the ARM EABI (Linux) numbering with the number and result in
 for pi32v2; this convention is defined here.
 
 Not implemented: the complete vendor instruction table, DSP/media extensions,
-and a Linux kernel ABI. Unsupported instructions stop with a diagnostic.
+and a Linux kernel ABI. Results and flags of the implemented instructions follow
+the hardware measurements recorded in `pi32v2-isa`. Unsupported instructions stop with a diagnostic.
 
 ### Xtensa LX6 and LX7
 
@@ -310,12 +322,12 @@ ELF32 images (`e_machine=94`). Implemented: `L32R`, `MOVI`, `ADDI`/`ADDMI`,
 `L8UI`/`L16SI`/`L16UI`/`L32I`/`S8I`/`S16I`/`S32I`, `ADD`/`SUB`/`AND`/`OR`/`XOR`,
 logical and arithmetic shifts, `NEG`/`ABS`, `BEQZ`/`BNEZ`/`BLTZ`/`BGEZ`,
 `BRI8` and `BRI12` integer branches, `BEQ`/`BNE`/`BLT`/`BGE`/`BLTU`/`BGEU` and
-bit branches, `CALL0`, `J`, `JX`, `CALLX0`, `RET`, `SYSCALL`, `RSR`/`WSR`,
-and `NOP`.
+bit branches, `ADDX2/4/8`, `SUBX2/4/8`, `EXTUI`, `CALL0`, `J`, `JX`, `CALLX0`,
+`RET`, `SYSCALL`, `RSR`/`WSR` of `LITBASE`, barriers, and `NOP`.
 
-System calls use number `a2`, arguments `a6`, `a3`, `a4`, `a5`, `a7`, `a8`, and
-result `a2` (the ESP-IDF/Xtensa convention), with the asm-generic Linux
-numbers.
+System calls use number `a2`, arguments `a6`, `a3`, `a4`, `a5`, `a8`, `a9`, and
+result `a2` (the Linux Xtensa register convention), but with the asm-generic
+Linux numbers instead of the Xtensa ones.
 
 Not implemented: 16-bit narrow instructions, windowed register calls
 (`CALL4`/`CALL8`/`CALL12`, `ENTRY`, `RETW`), floating point and SIMD, MAC16,
@@ -466,7 +478,7 @@ numbers:
 | `read` (stdin only) | 0 | 3 | 63 | 3 | 63 | 3 | 63 | 63 |
 | `write` (stdout/stderr) | 1 | 4 | 64 | 4 | 64 | 4 | 64 | 64 |
 | `close` | 3 | 6 | 57 | 6 | 57 | 6 | 57 | 57 |
-| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 222 |
+| `mmap` (anonymous, private) | 9 | 192 (`mmap2`) | 222 | 192 (`mmap2`) | 222 | 90, and 192 (`mmap2`) on 32-bit | 222 | 222 |
 | `munmap` (accepted, no-op) | 11 | 91 | 215 | 91 | 215 | 91 | 215 | 215 |
 | `brk` | 12 | 45 | 214 | 45 | 214 | 45 | 214 | 214 |
 | `exit` | 60 | 1 | 93 | 1 | 93 | 1/0 | 93 | 93 |
@@ -478,7 +490,10 @@ RISC-V, Xtensa, and RDNA 4 use asm-generic numbers. x86-16 uses the x86-32 `INT 
 numbering. `read` and `write` map directly to the host
 `InputStream`/`OutputStream` given to the Truffle context. Anonymous `mmap`
 returns memory from a fixed address range (`0x700000000000` for 64-bit,
-`0x40000000` for 32-bit). File-backed
+`0x40000000` for 32-bit) and skips pages already in use. A guest may map at
+most three quarters of the maximum JVM heap; beyond that `mmap` and `brk` fail,
+so raise `-Xmx` for larger guests. PowerPC reports errors in `CR0.SO`, and
+Mach-O guests in the carry flag, both with a positive error number. File-backed
 `mmap`, `openat`, `fstat`, `ioctl`, signals, threads, `arch_prctl`, and other
 calls return `-ENOSYS` (or are reported as unsupported). x86-32 uses
 `int 0x80`; `sysenter` is not implemented.
@@ -542,6 +557,9 @@ examples/                   source and prebuilt ELF fixtures
 scripts/gen-elf-fixtures.py generator for the original hand-assembled fixtures
 scripts/gen-more-fixtures.py generator for newer architecture fixtures
 scripts/gen-pi32v2-fixture.sh rebuilds hello-pi32v2.elf using pi32v2-isa
+src/test/native/            sources of the QEMU-checked test programs
+src/test/resources/torture/ prebuilt test programs and their QEMU output
+scripts/gen-torture-tests.sh rebuilds those programs and the recorded output
 scripts/build-riscv-tests.sh rebuilds the official RISC-V test fixtures
 scripts/benchmark.sh       builds and compares the integer benchmark
 scripts/benchmark-report.py builds CoreMark and writes benchmarks/RESULTS.md
@@ -564,6 +582,10 @@ The test suite checks:
   calls, stack frames, decimal output, `argc`/`argv`, exit status),
 - the official RISC-V ISA tests `rv64ui`, `rv64um`, `rv32ui`, `rv32um` from
   `riscv-tests` (119 prebuilt ELF fixtures, run as JUnit dynamic tests),
+- programs in `src/test/native/` whose output must match QEMU user mode: a C
+  torture program on nine targets, instruction-level tests of results and flags
+  for x86, ARM, AArch64, and PowerPC, and random Xtensa programs. They are
+  prebuilt; `scripts/gen-torture-tests.sh` rebuilds them with Zig and QEMU,
 - direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
   `push`/`pop`, 128-bit RISC-V wraparound, PowerPC 64 in both byte orders,
   pi32v2 arithmetic/stack/branches, Xtensa and x86-16 arithmetic, RDNA 4
