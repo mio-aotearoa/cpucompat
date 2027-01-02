@@ -36,6 +36,8 @@ public final class SyscallHandler {
     private static final int MAX_ERRNO = 4095;
 
     /** Size of the initial stack mapped below {@link #stackTop(int)}. */
+    /** Range after the first mapping that gets fast access. */
+    private static final long MMAP_WINDOW_SIZE = 32L << 20;
     public static final long STACK_SIZE = 8L * 1024 * 1024;
 
     private final Memory memory;
@@ -334,6 +336,7 @@ public final class SyscallHandler {
                 }
             }
         }
+        memory.optimizeMappings(base, base + Math.max(MMAP_WINDOW_SIZE, size));
         memory.mapRegion(base, size);
         memory.zero(base, size); // MAP_FIXED may replace existing contents
         if ((prot & PROT_EXEC) != 0) {

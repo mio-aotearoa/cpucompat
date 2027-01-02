@@ -36,6 +36,9 @@ import org.graalvm.options.OptionValues;
 
 /** One guest process: memory, initial stack, CPU and system calls. */
 public final class CpuContext {
+    /** Heap bytes after the program image that get fast access. */
+    private static final long HEAP_RESERVE = 16L << 20;
+
     private final CpuLanguage language;
     private final TruffleLanguage.Env env;
 
@@ -79,6 +82,14 @@ public final class CpuContext {
         long stackTop = SyscallHandler.stackTop(addressBits);
         if (elf.arch() != Arch.X86_16 && elf.arch() != Arch.FDS) {
             memory.mapRegion(stackTop - SyscallHandler.STACK_SIZE, SyscallHandler.STACK_SIZE);
+            memory.optimizeStack(stackTop - SyscallHandler.STACK_SIZE, stackTop);
+        }
+        long imageStart = Long.MAX_VALUE;
+        for (LoadedElf.Segment segment : elf.segments()) {
+            imageStart = Math.min(imageStart, segment.address());
+        }
+        if (imageStart < elf.imageEnd()) {
+            memory.optimizeImage(imageStart, elf.imageEnd(), HEAP_RESERVE);
         }
         String encodedEnv = options.get(CpuLanguage.GuestEnv);
         String[] environment = encodedEnv == null || encodedEnv.isEmpty()

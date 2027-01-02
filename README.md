@@ -518,13 +518,20 @@ On a GraalVM JDK, hot guest code is then compiled to machine code. This works fo
 x86-64, x86-32, AArch64, ARMv7, RISC-V 64 and 32, and PowerPC 32 and 64:
 
 1. `Regions` counts backward jumps. When a target is hot, it records the
-   instructions that the interpreter executes from there, with the jumps between
-   them, as a region of at most 400 instructions.
-2. `RegionRootNode` executes a region with the same `execute` methods as the
+   instructions that the interpreter executes, and how often each jump between them
+   is taken.
+2. The recorded code is divided into regions of about 100 instructions, so that the
+   most frequent jumps stay inside a region. Small regions compile in parallel.
+3. `RegionRootNode` executes a region with the same `execute` methods as the
    interpreter. The instruction words are compilation constants, so Truffle's
-   partial evaluation unrolls the region and folds the decoding.
-3. The interpreter continues until the compiled code is ready. Code that leaves a
-   region often is added to it, and the region is compiled again.
+   partial evaluation unrolls the region and folds the decoding. Flags are kept in a
+   private copy, so the compiler drops flag results that are never used.
+4. The interpreter continues until the compiled code is ready. Code that becomes hot
+   later gets its own regions.
+
+The program image with the first 16 MiB of its heap, the stack, and the first 32 MiB of
+mappings each have contiguous host storage. Accesses there need one check of the page
+permissions; other addresses need a page lookup.
 
 Regions are checked against the version of their code pages, so self-modifying
 code works, and the step limit stays exact. System calls always run in the

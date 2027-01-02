@@ -5,6 +5,7 @@ package com.cpucompat.cpu.arm;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuState;
 import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.cpu.CpuException;
@@ -20,6 +21,30 @@ import com.oracle.truffle.api.nodes.ExplodeLoop;
  * registers are not implemented.
  */
 public final class ArmCpu extends AbstractCpu {
+    /** Guest registers. Regions share the array and work on a copy of the other fields. */
+    private static final class State extends CpuState {
+        final long[] r;
+        boolean n;
+        boolean z;
+        boolean c;
+        boolean v;
+        boolean shifterCarry;
+
+        State(long[] r) {
+            this.r = r;
+        }
+
+        void copyFrom(State other) {
+            pc = other.pc;
+            n = other.n;
+            z = other.z;
+            c = other.c;
+            v = other.v;
+            shifterCarry = other.shifterCarry;
+        }
+    }
+
+    private final State state = new State(new long[16]);
     private static final long MASK = 0xFFFF_FFFFL;
     private static final int SP = 13;
     private static final int LR = 14;
@@ -40,17 +65,11 @@ public final class ArmCpu extends AbstractCpu {
     private static final int K_MISC = 11;
     private static final int K_NOP = 12;
 
-    private final long[] r = new long[16];
     private final InstructionCache insnCache = new InstructionCache();
     private final long[] kindPc = new long[KIND_CACHE_SIZE];
     private final long[] kindVersion = new long[KIND_CACHE_SIZE];
     private final int[] kindWord = new int[KIND_CACHE_SIZE];
     private final byte[] kindCode = new byte[KIND_CACHE_SIZE];
-    private boolean n;
-    private boolean z;
-    private boolean c;
-    private boolean v;
-    private boolean shifterCarry;
 
     public ArmCpu(Memory memory, SyscallHandler syscalls) {
         super(memory, syscalls);
@@ -63,23 +82,23 @@ public final class ArmCpu extends AbstractCpu {
 
     @Override
     public void init(long entry, long stackPointer) {
-        java.util.Arrays.fill(r, 0);
+        java.util.Arrays.fill(state.r, 0);
         java.util.Arrays.fill(kindPc, Long.MIN_VALUE);
-        pc = entry & MASK;
-        r[SP] = stackPointer & MASK;
-        n = z = c = v = false;
+        state.pc = entry & MASK;
+        state.r[SP] = stackPointer & MASK;
+        state.n = state.z = state.c = state.v = false;
     }
 
     @Override
     public long register(int index) {
-        return r[index];
+        return state.r[index];
     }
 
-    private long readReg(int reg, long at) {
+    private long readReg(State st, int reg, long at) {
         if (reg == PC) {
             return (at + 8) & MASK;
         }
-        return r[reg] & MASK;
+        return st.r[reg] & MASK;
     }
 
     @TruffleBoundary
@@ -88,30 +107,30 @@ public final class ArmCpu extends AbstractCpu {
                 + Long.toHexString(target) + " at 0x" + Long.toHexString(at) + ")");
     }
 
-    private void writeReg(int reg, long value, long at) {
+    private void writeReg(State st, int reg, long value, long at) {
         value &= MASK;
         if (reg == PC) {
             if ((value & 1) != 0) { // writes to PC interwork on ARMv7
                 throw thumbUnsupported(value, at);
             }
-            pc = value & ~3L;
+            st.pc = value & ~3L;
         } else {
-            r[reg] = value;
+            st.r[reg] = value;
         }
     }
 
-    private boolean condition(int cond) {
+    private boolean condition(State st, int cond) {
         if (cond == 15) {
             return true;
         }
         boolean base = switch (cond >>> 1) {
-            case 0 -> z;
-            case 1 -> c;
-            case 2 -> n;
-            case 3 -> v;
-            case 4 -> c && !z;
-            case 5 -> n == v;
-            case 6 -> n == v && !z;
+            case 0 -> st.z;
+            case 1 -> st.c;
+            case 2 -> st.n;
+            case 3 -> st.v;
+            case 4 -> st.c && !st.z;
+            case 5 -> st.n == st.v;
+            case 6 -> st.n == st.v && !st.z;
             default -> true;
         };
         return (cond & 1) != 0 ? !base : base;
@@ -126,23 +145,23 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     /** Decodes the barrel-shifted operand 2 of a data processing instruction. */
-    private long operand2(long insn, long at, boolean immediate) {
+    private long operand2(State st, long insn, long at, boolean immediate) {
         if (immediate) {
             int imm = (int) (insn & 0xFF);
             int rot = (int) ((insn >>> 8) & 0xF) * 2;
             long value = rotateRight(imm, rot);
-            shifterCarry = rot == 0 ? c : ((value >>> 31) & 1) != 0;
+            st.shifterCarry = rot == 0 ? st.c : ((value >>> 31) & 1) != 0;
             return value;
         }
         int rm = (int) (insn & 0xF);
         int type = (int) ((insn >>> 5) & 3);
-        long value = readReg(rm, at);
+        long value = readReg(st, rm, at);
         boolean registerShift = ((insn >>> 4) & 1) != 0;
         int amount;
         boolean noShift = false;
         if (registerShift) {
             int rs = (int) ((insn >>> 8) & 0xF);
-            amount = (int) (readReg(rs, at) & 0xFF);
+            amount = (int) (readReg(st, rs, at) & 0xFF);
             if (amount == 0) {
                 noShift = true;
             }
@@ -154,63 +173,63 @@ public final class ArmCpu extends AbstractCpu {
                 } else if (type == 1 || type == 2) {
                     amount = 32;
                 } else { // RRX
-                    long result = (value >>> 1) | (c ? 0x8000_0000L : 0);
-                    shifterCarry = (value & 1) != 0;
+                    long result = (value >>> 1) | (st.c ? 0x8000_0000L : 0);
+                    st.shifterCarry = (value & 1) != 0;
                     return result & MASK;
                 }
             }
         }
         if (noShift) {
-            shifterCarry = c;
+            st.shifterCarry = st.c;
             return value;
         }
         switch (type) {
             case 0 -> { // LSL
                 if (amount < 32) {
-                    shifterCarry = ((value >>> (32 - amount)) & 1) != 0;
+                    st.shifterCarry = ((value >>> (32 - amount)) & 1) != 0;
                     return (value << amount) & MASK;
                 }
-                shifterCarry = amount == 32 && (value & 1) != 0;
+                st.shifterCarry = amount == 32 && (value & 1) != 0;
                 return 0;
             }
             case 1 -> { // LSR
                 if (amount < 32) {
-                    shifterCarry = ((value >>> (amount - 1)) & 1) != 0;
+                    st.shifterCarry = ((value >>> (amount - 1)) & 1) != 0;
                     return value >>> amount;
                 }
-                shifterCarry = amount == 32 && ((value >>> 31) & 1) != 0;
+                st.shifterCarry = amount == 32 && ((value >>> 31) & 1) != 0;
                 return 0;
             }
             case 2 -> { // ASR
                 long signedValue = sx(value, 32);
                 if (amount < 32) {
-                    shifterCarry = ((value >>> (amount - 1)) & 1) != 0;
+                    st.shifterCarry = ((value >>> (amount - 1)) & 1) != 0;
                     return (signedValue >> amount) & MASK;
                 }
-                shifterCarry = signedValue < 0;
+                st.shifterCarry = signedValue < 0;
                 return signedValue < 0 ? MASK : 0;
             }
             default -> { // ROR
                 int rot = amount & 31;
                 if (rot == 0) {
-                    shifterCarry = (value & 0x8000_0000L) != 0;
+                    st.shifterCarry = (value & 0x8000_0000L) != 0;
                     return value;
                 }
-                shifterCarry = ((value >>> (rot - 1)) & 1) != 0;
+                st.shifterCarry = ((value >>> (rot - 1)) & 1) != 0;
                 return ((value >>> rot) | (value << (32 - rot))) & MASK;
             }
         }
     }
 
-    private void setLogicalFlags(long result) {
-        n = (result & 0x8000_0000L) != 0;
-        z = result == 0;
-        c = shifterCarry;
+    private void setLogicalFlags(State st, long result) {
+        st.n = (result & 0x8000_0000L) != 0;
+        st.z = result == 0;
+        st.c = st.shifterCarry;
     }
 
-    private void setNZ(long result) {
-        n = (result & 0x8000_0000L) != 0;
-        z = result == 0;
+    private void setNZ(State st, long result) {
+        st.n = (result & 0x8000_0000L) != 0;
+        st.z = result == 0;
     }
 
     private static int classify(long insn) {
@@ -280,7 +299,7 @@ public final class ArmCpu extends AbstractCpu {
 
     @Override
     public void step() {
-        long at = pc & MASK;
+        long at = state.pc & MASK;
         long version = memory.codeVersion(at);
         long insn;
         int kind;
@@ -301,7 +320,7 @@ public final class ArmCpu extends AbstractCpu {
             insn = memory.read32(at);
             kind = classify(insn);
         }
-        execute(kind, at, insn);
+        execute(state, kind, at, insn);
     }
 
     @Override
@@ -345,57 +364,74 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     @Override
-    public void executeInRegion(RegionInstruction instruction) {
-        long insn = ((RegionInstruction.Word) instruction).word;
-        execute(classify(insn), instruction.address, insn);
+    public CpuState enterRegion() {
+        State copy = new State(state.r);
+        copy.copyFrom(state);
+        return copy;
     }
 
-    private void execute(int kind, long at, long insn) {
-        pc = (at + 4) & MASK;
+    @Override
+    public void leaveRegion(CpuState copy) {
+        state.copyFrom((State) copy);
+    }
+
+    @Override
+    public long pc() {
+        return state.pc;
+    }
+
+    @Override
+    public void executeInRegion(CpuState st, RegionInstruction instruction) {
+        long insn = ((RegionInstruction.Word) instruction).word;
+        execute((State) st, classify(insn), instruction.address, insn);
+    }
+
+    private void execute(State st, int kind, long at, long insn) {
+        st.pc = (at + 4) & MASK;
         int cond = (int) ((insn >>> 28) & 0xF);
-        if (!condition(cond)) {
+        if (!condition(st, cond)) {
             return;
         }
         switch (kind) {
-            case K_BRANCH -> execBranch(insn, at);
-            case K_MOVEWIDE -> execMoveWide(insn, at);
-            case K_DATAPROC -> execDataProcessing(insn, at);
-            case K_MULTIPLY -> execMultiply(insn, at);
-            case K_BITFIELD -> execBitField(insn, at);
-            case K_EXTEND -> execExtend(insn, at);
-            case K_LOADSTORE -> execLoadStore(insn, at);
-            case K_LOADSTOREHALF -> execLoadStoreHalf(insn, at);
-            case K_BLOCK -> execBlockTransfer(insn, at);
-            case K_SVC -> execSvc(insn, at);
-            case K_MISC -> execMisc(insn, at);
+            case K_BRANCH -> execBranch(st, insn, at);
+            case K_MOVEWIDE -> execMoveWide(st, insn, at);
+            case K_DATAPROC -> execDataProcessing(st, insn, at);
+            case K_MULTIPLY -> execMultiply(st, insn, at);
+            case K_BITFIELD -> execBitField(st, insn, at);
+            case K_EXTEND -> execExtend(st, insn, at);
+            case K_LOADSTORE -> execLoadStore(st, insn, at);
+            case K_LOADSTOREHALF -> execLoadStoreHalf(st, insn, at);
+            case K_BLOCK -> execBlockTransfer(st, insn, at);
+            case K_SVC -> execSvc(st, insn, at);
+            case K_MISC -> execMisc(st, insn, at);
             case K_NOP -> { }
             default -> throw unsupported(insn, at);
         }
     }
 
-    private boolean execBranch(long insn, long at) {
+    private boolean execBranch(State st, long insn, long at) {
         if ((insn & 0x0E00_0000L) == 0x0A00_0000L) {
             boolean link = ((insn >>> 24) & 1) != 0;
             long offset = sx(insn & 0x00FF_FFFFL, 24) << 2;
             long target = (at + 8 + offset) & MASK;
             if (link) {
-                r[LR] = (at + 4) & MASK;
+                st.r[LR] = (at + 4) & MASK;
             }
-            pc = target & ~3L;
+            st.pc = target & ~3L;
             return true;
         }
         long mask = insn & 0x0FFF_FFF0L;
         if (mask == 0x012F_FF10L || mask == 0x012F_FF30L) { // BX / BLX
             int rm = (int) (insn & 0xF);
-            long target = readReg(rm, at);
+            long target = readReg(st, rm, at);
             if ((target & 1) != 0) {
                 throw new CpuException("Thumb state is not supported (BX/BLX target 0x"
                         + Long.toHexString(target) + ")");
             }
             if (mask == 0x012F_FF30L) {
-                r[LR] = (at + 4) & MASK;
+                st.r[LR] = (at + 4) & MASK;
             }
-            pc = target & ~3L;
+            st.pc = target & ~3L;
             return true;
         }
         long bx = insn & 0x0FFF_FFF0L;
@@ -405,7 +441,7 @@ public final class ArmCpu extends AbstractCpu {
         return false;
     }
 
-    private boolean execDataProcessing(long insn, long at) {
+    private boolean execDataProcessing(State st, long insn, long at) {
         if ((insn & 0x0C00_0000L) != 0x0000_0000L) {
             return false;
         }
@@ -419,13 +455,13 @@ public final class ArmCpu extends AbstractCpu {
         int rn = (int) ((insn >>> 16) & 0xF);
         int rd = (int) ((insn >>> 12) & 0xF);
         boolean immediate = ((insn >>> 25) & 1) != 0;
-        long b = operand2(insn, at, immediate);
-        long a = readReg(rn, at);
+        long b = operand2(st, insn, at, immediate);
+        long a = readReg(st, rn, at);
         long result;
         boolean write = true;
         boolean arithmetic = false;
-        boolean carryOut = c;
-        boolean overflow = v;
+        boolean carryOut = st.c;
+        boolean overflow = st.v;
         switch (opcode) {
             case 0 -> { // AND
                 result = a & b;
@@ -453,7 +489,7 @@ public final class ArmCpu extends AbstractCpu {
                 arithmetic = true;
             }
             case 5 -> { // ADC
-                long carryIn = c ? 1 : 0;
+                long carryIn = st.c ? 1 : 0;
                 long sum = a + b + carryIn;
                 result = sum & MASK;
                 carryOut = sum > MASK;
@@ -461,7 +497,7 @@ public final class ArmCpu extends AbstractCpu {
                 arithmetic = true;
             }
             case 6 -> { // SBC
-                long borrow = c ? 0 : 1;
+                long borrow = st.c ? 0 : 1;
                 long diff = a - b - borrow;
                 result = diff & MASK;
                 carryOut = diff >= 0;
@@ -469,7 +505,7 @@ public final class ArmCpu extends AbstractCpu {
                 arithmetic = true;
             }
             case 7 -> { // RSC
-                long borrow = c ? 0 : 1;
+                long borrow = st.c ? 0 : 1;
                 long diff = b - a - borrow;
                 result = diff & MASK;
                 carryOut = diff >= 0;
@@ -520,15 +556,15 @@ public final class ArmCpu extends AbstractCpu {
         result &= MASK;
         if (s) {
             if (arithmetic) {
-                setNZ(result);
-                c = carryOut;
-                v = overflow;
+                setNZ(st, result);
+                st.c = carryOut;
+                st.v = overflow;
             } else {
-                setLogicalFlags(result);
+                setLogicalFlags(st, result);
             }
         }
         if (write) {
-            writeReg(rd, result, at);
+            writeReg(st, rd, result, at);
         }
         return true;
     }
@@ -559,46 +595,46 @@ public final class ArmCpu extends AbstractCpu {
         return (short) (top ? value >>> 16 : value);
     }
 
-    private void execMisc(long insn, long at) {
+    private void execMisc(State st, long insn, long at) {
         int hi = (int) ((insn >>> 16) & 0xF);
         int mid = (int) ((insn >>> 12) & 0xF);
         int third = (int) ((insn >>> 8) & 0xF);
-        long m = readReg((int) (insn & 0xF), at);
+        long m = readReg(st, (int) (insn & 0xF), at);
         if ((insn & 0x0FFF_0FF0L) == 0x016F_0F10L) { // CLZ
-            writeReg(mid, Integer.numberOfLeadingZeros((int) m), at);
+            writeReg(st, mid, Integer.numberOfLeadingZeros((int) m), at);
         } else if ((insn & 0x0F90_00F0L) == 0x0100_0050L) { // QADD / QSUB / QDADD / QDSUB
-            long n2 = sx(readReg(hi, at), 32);
+            long n2 = sx(readReg(st, hi, at), 32);
             if ((insn & 0x0040_0000L) != 0) {
                 n2 = saturate(2 * n2, Integer.MIN_VALUE, Integer.MAX_VALUE);
             }
             long sum = sx(m, 32) + ((insn & 0x0020_0000L) != 0 ? -n2 : n2);
-            writeReg(mid, saturate(sum, Integer.MIN_VALUE, Integer.MAX_VALUE), at);
+            writeReg(st, mid, saturate(sum, Integer.MIN_VALUE, Integer.MAX_VALUE), at);
         } else if ((insn & 0x0F90_0090L) == 0x0100_0080L) { // halfword multiplies
             boolean x = (insn & 0x20) != 0;
-            long s = halfword(readReg(third, at), (insn & 0x40) != 0);
+            long s = halfword(readReg(st, third, at), (insn & 0x40) != 0);
             switch ((int) ((insn >>> 21) & 3)) {
-                case 0 -> writeReg(hi, halfword(m, x) * s + readReg(mid, at), at); // SMLAxy
+                case 0 -> writeReg(st, hi, halfword(m, x) * s + readReg(st, mid, at), at); // SMLAxy
                 case 1 -> { // SMLAWy / SMULWy
                     long product = (sx(m, 32) * s) >> 16;
-                    writeReg(hi, x ? product : product + readReg(mid, at), at);
+                    writeReg(st, hi, x ? product : product + readReg(st, mid, at), at);
                 }
                 case 2 -> { // SMLALxy
-                    long sum = ((readReg(hi, at) << 32) | readReg(mid, at)) + halfword(m, x) * s;
-                    writeReg(mid, sum, at);
-                    writeReg(hi, sum >>> 32, at);
+                    long sum = ((readReg(st, hi, at) << 32) | readReg(st, mid, at)) + halfword(m, x) * s;
+                    writeReg(st, mid, sum, at);
+                    writeReg(st, hi, sum >>> 32, at);
                 }
-                default -> writeReg(hi, halfword(m, x) * s, at); // SMULxy
+                default -> writeReg(st, hi, halfword(m, x) * s, at); // SMULxy
             }
         } else if ((insn & 0x0FF0_00F0L) == 0x0040_0090L) { // UMAAL
-            long sum = m * readReg(third, at) + readReg(hi, at) + readReg(mid, at);
-            writeReg(mid, sum, at);
-            writeReg(hi, sum >>> 32, at);
+            long sum = m * readReg(st, third, at) + readReg(st, hi, at) + readReg(st, mid, at);
+            writeReg(st, mid, sum, at);
+            writeReg(st, hi, sum >>> 32, at);
         } else if ((insn & 0x0FBF_0F70L) == 0x06BF_0F30L) {
             int value = (int) m;
             boolean high = (insn & 0x0040_0000L) != 0;
             boolean half = (insn & 0x80) != 0;
             int swapped = Integer.reverseBytes(value);
-            writeReg(mid, high ? (half ? Short.reverseBytes((short) value) : Integer.reverse(value))
+            writeReg(st, mid, high ? (half ? Short.reverseBytes((short) value) : Integer.reverse(value))
                     : (half ? Integer.rotateLeft(swapped, 16) : swapped), at);
         } else if ((insn & 0x0F80_00F0L) == 0x0680_0070L) { // SXTAB / SXTAH / UXTAB / UXTAH
             long value = rotateRight(m, (int) ((insn >>> 10) & 3) * 8);
@@ -606,49 +642,49 @@ public final class ArmCpu extends AbstractCpu {
                 boolean unsigned = (insn & 0x0040_0000L) != 0;
                 long low = unsigned ? value & 0xFF : sx(value, 8);
                 long high = unsigned ? (value >>> 16) & 0xFF : sx(value >>> 16, 8);
-                long n2 = hi == PC ? 0 : readReg(hi, at);
-                writeReg(mid, ((n2 + low) & 0xFFFF) | ((((n2 >>> 16) + high) & 0xFFFF) << 16), at);
+                long n2 = hi == PC ? 0 : readReg(st, hi, at);
+                writeReg(st, mid, ((n2 + low) & 0xFFFF) | ((((n2 >>> 16) + high) & 0xFFFF) << 16), at);
                 return;
             }
             int bits = (insn & 0x0010_0000L) != 0 ? 16 : 8;
             value = (insn & 0x0040_0000L) != 0 ? value & mask(bits) : sx(value, bits);
-            writeReg(mid, readReg(hi, at) + value, at);
+            writeReg(st, mid, readReg(st, hi, at) + value, at);
         } else if ((insn & 0x0FF0_0030L) == 0x0680_0010L) { // PKHBT / PKHTB
-            long shifted = operand2(insn & ~0x10L, at, false);
-            long n2 = readReg(hi, at);
-            writeReg(mid, (insn & 0x40) != 0 ? (n2 & 0xFFFF_0000L) | (shifted & 0xFFFF)
+            long shifted = operand2(st, insn & ~0x10L, at, false);
+            long n2 = readReg(st, hi, at);
+            writeReg(st, mid, (insn & 0x40) != 0 ? (n2 & 0xFFFF_0000L) | (shifted & 0xFFFF)
                     : (shifted & 0xFFFF_0000L) | (n2 & 0xFFFF), at);
         } else if ((insn & 0x0FA0_0030L) == 0x06A0_0010L) { // SSAT / USAT
-            long shifted = sx(operand2(insn & ~0x10L, at, false), 32);
+            long shifted = sx(operand2(st, insn & ~0x10L, at, false), 32);
             int bits = (int) ((insn >>> 16) & 0x1F);
-            writeReg(mid, (insn & 0x0040_0000L) != 0 ? saturate(shifted, 0, mask(bits))
+            writeReg(st, mid, (insn & 0x0040_0000L) != 0 ? saturate(shifted, 0, mask(bits))
                     : saturate(shifted, -(1L << bits), mask(bits)), at);
         } else { // SMMUL / SMMLA / SMMLS
-            long product = sx(m, 32) * sx(readReg(third, at), 32);
-            long accumulator = mid == 15 ? 0 : readReg(mid, at) << 32;
+            long product = sx(m, 32) * sx(readReg(st, third, at), 32);
+            long accumulator = mid == 15 ? 0 : readReg(st, mid, at) << 32;
             long sum = (insn & 0x40) != 0 ? accumulator - product : accumulator + product;
             if ((insn & 0x20) != 0) { // the R forms round
                 sum += 0x8000_0000L;
             }
-            writeReg(hi, sum >>> 32, at);
+            writeReg(st, hi, sum >>> 32, at);
         }
     }
 
-    private boolean execMultiply(long insn, long at) {
+    private boolean execMultiply(State st, long insn, long at) {
         long divideKey = insn & 0x0FF0_F0F0L;
         if (divideKey == 0x0730_F010L || divideKey == 0x0710_F010L) { // UDIV / SDIV
             int rd = (int) ((insn >>> 16) & 0xF);
             int rn = (int) (insn & 0xF);
             int rm = (int) ((insn >>> 8) & 0xF);
-            int dividend = (int) readReg(rn, at);
-            int divisor = (int) readReg(rm, at);
+            int dividend = (int) readReg(st, rn, at);
+            int divisor = (int) readReg(st, rm, at);
             int result;
             if (divideKey == 0x0730_F010L) {
                 result = divisor == 0 ? 0 : Integer.divideUnsigned(dividend, divisor);
             } else {
                 result = divisor == 0 ? 0 : dividend / divisor;
             }
-            writeReg(rd, result, at);
+            writeReg(st, rd, result, at);
             return true;
         }
         if ((insn & 0x0FF0_00F0L) == 0x0060_0090L) { // MLS
@@ -656,8 +692,8 @@ public final class ArmCpu extends AbstractCpu {
             int ra = (int) ((insn >>> 12) & 0xF);
             int rs = (int) ((insn >>> 8) & 0xF);
             int rn = (int) (insn & 0xF);
-            long result = (readReg(ra, at) - readReg(rn, at) * readReg(rs, at)) & MASK;
-            writeReg(rd, result, at);
+            long result = (readReg(st, ra, at) - readReg(st, rn, at) * readReg(st, rs, at)) & MASK;
+            writeReg(st, rd, result, at);
             return true;
         }
         if ((insn & 0x0FC0_00F0L) == 0x0000_0090L) { // MUL / MLA
@@ -667,14 +703,14 @@ public final class ArmCpu extends AbstractCpu {
             int rn = (int) ((insn >>> 12) & 0xF);
             int rs = (int) ((insn >>> 8) & 0xF);
             int rm = (int) (insn & 0xF);
-            long result = (readReg(rm, at) * readReg(rs, at)) & MASK;
+            long result = (readReg(st, rm, at) * readReg(st, rs, at)) & MASK;
             if (accumulate) {
-                result = (result + readReg(rn, at)) & MASK;
+                result = (result + readReg(st, rn, at)) & MASK;
             }
             if (s) {
-                setNZ(result);
+                setNZ(st, result);
             }
-            writeReg(rd, result, at);
+            writeReg(st, rd, result, at);
             return true;
         }
         if ((insn & 0x0F80_00F0L) == 0x0080_0090L) { // UMULL/UMLAL/SMULL/SMLAL
@@ -685,8 +721,8 @@ public final class ArmCpu extends AbstractCpu {
             int rdLo = (int) ((insn >>> 12) & 0xF);
             int rs = (int) ((insn >>> 8) & 0xF);
             int rm = (int) (insn & 0xF);
-            long a = readReg(rm, at);
-            long b = readReg(rs, at);
+            long a = readReg(st, rm, at);
+            long b = readReg(st, rs, at);
             long product;
             if (signed) {
                 product = sx(a, 32) * sx(b, 32);
@@ -694,36 +730,36 @@ public final class ArmCpu extends AbstractCpu {
                 product = (a & MASK) * (b & MASK);
             }
             if (accumulate) {
-                long acc = (readReg(rdHi, at) << 32) | readReg(rdLo, at);
+                long acc = (readReg(st, rdHi, at) << 32) | readReg(st, rdLo, at);
                 product += acc;
             }
             if (s) {
-                n = product < 0;
-                z = product == 0;
+                st.n = product < 0;
+                st.z = product == 0;
             }
-            writeReg(rdLo, product, at);
-            writeReg(rdHi, product >>> 32, at);
+            writeReg(st, rdLo, product, at);
+            writeReg(st, rdHi, product >>> 32, at);
             return true;
         }
         return false;
     }
 
-    private boolean execMoveWide(long insn, long at) {
+    private boolean execMoveWide(State st, long insn, long at) {
         long code = insn & 0x0FF0_0000L;
         if (code == 0x0300_0000L || code == 0x0340_0000L) { // MOVW / MOVT
             int rd = (int) ((insn >>> 12) & 0xF);
             long imm16 = ((((insn >>> 16) & 0xFL) << 12) | (insn & 0xFFFL)) & 0xFFFFL;
             if (code == 0x0300_0000L) {
-                writeReg(rd, imm16, at);
+                writeReg(st, rd, imm16, at);
             } else {
-                writeReg(rd, (readReg(rd, at) & 0xFFFFL) | (imm16 << 16), at);
+                writeReg(st, rd, (readReg(st, rd, at) & 0xFFFFL) | (imm16 << 16), at);
             }
             return true;
         }
         return false;
     }
 
-    private boolean execLoadStore(long insn, long at) {
+    private boolean execLoadStore(State st, long insn, long at) {
         if ((insn & 0x0C00_0000L) != 0x0400_0000L) {
             return false;
         }
@@ -743,12 +779,12 @@ public final class ArmCpu extends AbstractCpu {
                 throw new CpuException("unsupported ARM instruction 0x" + Long.toHexString(insn)
                         + " at 0x" + Long.toHexString(at));
             }
-            offset = operand2(insn, at, false);
+            offset = operand2(st, insn, at, false);
         }
         if (!up) {
             offset = (-offset) & MASK;
         }
-        long base = readReg(rn, at);
+        long base = readReg(st, rn, at);
         long address;
         if (pre) {
             address = (base + offset) & MASK;
@@ -759,7 +795,7 @@ public final class ArmCpu extends AbstractCpu {
         if (load) {
             loaded = byteAccess ? memory.read8(address) : memory.read32(address);
         } else {
-            long value = readReg(rd, at);
+            long value = readReg(st, rd, at);
             if (byteAccess) {
                 memory.write8(address, (int) value);
             } else {
@@ -768,16 +804,16 @@ public final class ArmCpu extends AbstractCpu {
         }
         if (writeback || !pre) {
             if (rn != PC) {
-                writeReg(rn, (base + offset) & MASK, at);
+                writeReg(st, rn, (base + offset) & MASK, at);
             }
         }
         if (load) {
-            writeReg(rd, loaded, at);
+            writeReg(st, rd, loaded, at);
         }
         return true;
     }
 
-    private boolean execLoadStoreHalf(long insn, long at) {
+    private boolean execLoadStoreHalf(State st, long insn, long at) {
         if ((insn & 0x0E00_0090L) != 0x0000_0090L) {
             return false;
         }
@@ -797,12 +833,12 @@ public final class ArmCpu extends AbstractCpu {
         if (immediate) {
             offset = ((insn >>> 4) & 0xF0L) | (insn & 0xFL);
         } else {
-            offset = readReg((int) (insn & 0xF), at);
+            offset = readReg(st, (int) (insn & 0xF), at);
         }
         if (!up) {
             offset = (-offset) & MASK;
         }
-        long base = readReg(rn, at);
+        long base = readReg(st, rn, at);
         long address = pre ? (base + offset) & MASK : base;
         if (s == 1 && !load) {
             // LDRD (H=0) / STRD (H=1): bit 20 is inverted for these.
@@ -811,17 +847,17 @@ public final class ArmCpu extends AbstractCpu {
                 long hi = memory.read32((address + 4) & MASK);
                 if (writeback || !pre) {
                     if (rn != PC) {
-                        writeReg(rn, (base + offset) & MASK, at);
+                        writeReg(st, rn, (base + offset) & MASK, at);
                     }
                 }
-                writeReg(rd, lo, at);
-                writeReg(rd + 1, hi, at);
+                writeReg(st, rd, lo, at);
+                writeReg(st, rd + 1, hi, at);
             } else {
-                memory.write32(address, readReg(rd, at));
-                memory.write32((address + 4) & MASK, readReg(rd + 1, at));
+                memory.write32(address, readReg(st, rd, at));
+                memory.write32((address + 4) & MASK, readReg(st, rd + 1, at));
                 if (writeback || !pre) {
                     if (rn != PC) {
-                        writeReg(rn, (base + offset) & MASK, at);
+                        writeReg(st, rn, (base + offset) & MASK, at);
                     }
                 }
             }
@@ -840,18 +876,18 @@ public final class ArmCpu extends AbstractCpu {
             }
             if (writeback || !pre) {
                 if (rn != PC) {
-                    writeReg(rn, (base + offset) & MASK, at);
+                    writeReg(st, rn, (base + offset) & MASK, at);
                 }
             }
-            writeReg(rd, value, at);
+            writeReg(st, rd, value, at);
         } else {
             if (h == 0) {
                 throw new CpuException("halfword store requires H=1");
             }
-            memory.write16(address, (int) readReg(rd, at));
+            memory.write16(address, (int) readReg(st, rd, at));
             if (writeback || !pre) {
                 if (rn != PC) {
-                    writeReg(rn, (base + offset) & MASK, at);
+                    writeReg(st, rn, (base + offset) & MASK, at);
                 }
             }
         }
@@ -859,7 +895,7 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     @ExplodeLoop
-    private boolean execBlockTransfer(long insn, long at) {
+    private boolean execBlockTransfer(State st, long insn, long at) {
         if ((insn & 0x0E00_0000L) != 0x0800_0000L) {
             return false;
         }
@@ -876,7 +912,7 @@ public final class ArmCpu extends AbstractCpu {
         if (count == 0) {
             return true;
         }
-        long base = readReg(rn, at);
+        long base = readReg(st, rn, at);
         long start;
         if (up) {
             start = pre ? (base + 4) & MASK : base;
@@ -890,22 +926,22 @@ public final class ArmCpu extends AbstractCpu {
             }
             if (load) {
                 long value = memory.read32(address);
-                writeReg(reg, value, at);
+                writeReg(st, reg, value, at);
             } else {
-                memory.write32(address, readReg(reg, at));
+                memory.write32(address, readReg(st, reg, at));
             }
             address = (address + 4) & MASK;
         }
         if (writeback) {
             long newBase = up ? (base + 4L * count) & MASK : (base - 4L * count) & MASK;
             if (rn != PC) {
-                writeReg(rn, newBase, at);
+                writeReg(st, rn, newBase, at);
             }
         }
         return true;
     }
 
-    private boolean execExtend(long insn, long at) {
+    private boolean execExtend(State st, long insn, long at) {
         long key = insn & 0x0FFF_00F0L;
         int kind;
         if (key == 0x06AF_0070L) kind = 0; // SXTB
@@ -916,18 +952,18 @@ public final class ArmCpu extends AbstractCpu {
         int rd = (int) ((insn >>> 12) & 0xF);
         int rm = (int) (insn & 0xF);
         int rot = (int) ((insn >>> 10) & 3);
-        long value = rotateRight(readReg(rm, at), rot * 8);
+        long value = rotateRight(readReg(st, rm, at), rot * 8);
         long result = switch (kind) {
             case 0 -> sx(value, 8) & MASK;
             case 1 -> value & 0xFFL;
             case 2 -> sx(value, 16) & MASK;
             default -> value & 0xFFFFL;
         };
-        writeReg(rd, result, at);
+        writeReg(st, rd, result, at);
         return true;
     }
 
-    private boolean execBitField(long insn, long at) {
+    private boolean execBitField(State st, long insn, long at) {
         long key = insn & 0x0FE0_0000L;
         if (key != 0x07A0_0000L && key != 0x07C0_0000L && key != 0x07E0_0000L) {
             return false;
@@ -950,22 +986,22 @@ public final class ArmCpu extends AbstractCpu {
                     + " at 0x" + Long.toHexString(at));
         }
         long mask = width == 32 ? MASK : ((1L << width) - 1) << lsb;
-        long source = readReg(rn, at);
+        long source = readReg(st, rn, at);
         long result;
         if (op == 15) { // UBFX
             result = (source >>> lsb) & (mask >>> lsb);
         } else if (op == 13) { // SBFX
             result = sx((source >>> lsb) & (mask >>> lsb), width) & MASK;
         } else if (rn == 15) { // BFC
-            result = readReg(rd, at) & ~mask & MASK;
+            result = readReg(st, rd, at) & ~mask & MASK;
         } else { // BFI
-            result = ((readReg(rd, at) & ~mask) | ((source << lsb) & mask)) & MASK;
+            result = ((readReg(st, rd, at) & ~mask) | ((source << lsb) & mask)) & MASK;
         }
-        writeReg(rd, result, at);
+        writeReg(st, rd, result, at);
         return true;
     }
 
-    private boolean execSvc(long insn, long at) {
+    private boolean execSvc(State st, long insn, long at) {
         if ((insn & 0x0F00_0000L) != 0x0F00_0000L) {
             return false;
         }
@@ -975,11 +1011,11 @@ public final class ArmCpu extends AbstractCpu {
                 return false;
             }
         }
-        long number = readReg(7, at);
+        long number = readReg(st, 7, at);
         long result = syscalls.dispatch(Arch.ARM32, number,
-                readReg(0, at), readReg(1, at), readReg(2, at),
-                readReg(3, at), readReg(4, at), readReg(5, at));
-        r[0] = result & MASK;
+                readReg(st, 0, at), readReg(st, 1, at), readReg(st, 2, at),
+                readReg(st, 3, at), readReg(st, 4, at), readReg(st, 5, at));
+        st.r[0] = result & MASK;
         return true;
     }
 }

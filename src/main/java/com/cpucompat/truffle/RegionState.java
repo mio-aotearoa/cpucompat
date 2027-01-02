@@ -12,6 +12,9 @@ final class RegionState {
     /** Code generation at the start of the call. */
     long generation;
 
+    /** Makes the region return at once. */
+    boolean submit;
+
     /** False if the region was not compiled and did nothing. */
     boolean executed;
     /** Instructions executed by the call. */

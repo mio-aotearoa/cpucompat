@@ -5,6 +5,7 @@ package com.cpucompat.cpu.x86;
 
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuState;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.cpu.RegionRunner;
@@ -24,6 +25,40 @@ import java.math.BigInteger;
  * are not implemented.
  */
 public final class X86Cpu extends AbstractCpu {
+    /** Guest registers. Regions share the array and work on a copy of the other fields. */
+    private static final class State extends CpuState {
+        final long[] regs;
+        boolean cf;
+        boolean pf;
+        boolean af;
+        boolean zf;
+        boolean sf;
+        boolean of;
+        boolean df;
+        long parityResult;
+        boolean parityValid;
+        boolean rexPresent;
+
+        State(long[] regs) {
+            this.regs = regs;
+        }
+
+        void copyFrom(State other) {
+            pc = other.pc;
+            cf = other.cf;
+            pf = other.pf;
+            af = other.af;
+            zf = other.zf;
+            sf = other.sf;
+            of = other.of;
+            df = other.df;
+            parityResult = other.parityResult;
+            parityValid = other.parityValid;
+            rexPresent = other.rexPresent;
+        }
+    }
+
+    private final State state = new State(new long[16]);
     private final long[] instructionCachePc = new long[1024];
     private final long[] instructionCacheVersion = new long[1024];
     private final byte[][] instructionCacheBytes = new byte[1024][16];
@@ -37,21 +72,10 @@ public final class X86Cpu extends AbstractCpu {
 
     private static final BigInteger TWO_64 = BigInteger.ONE.shiftLeft(64);
 
-    private final long[] regs = new long[16];
     private final boolean mode32;
-    private boolean cf;
-    private boolean pf;
-    private boolean af;
-    private boolean zf;
-    private boolean sf;
-    private boolean of;
-    private boolean df;
-    private long parityResult;
-    private boolean parityValid;
 
     // Per-instruction decoding state used by register helpers.
     private int rex;
-    private boolean rexPresent;
     private boolean addr32;
     private final Decoder decoder = new Decoder();
 
@@ -217,17 +241,17 @@ public final class X86Cpu extends AbstractCpu {
 
     @Override
     public void init(long entry, long stackPointer) {
-        java.util.Arrays.fill(regs, 0);
-        pc = mode32 ? entry & MASK32 : entry;
-        regs[RSP] = mode32 ? stackPointer & MASK32 : stackPointer;
-        cf = pf = af = zf = sf = of = df = false;
-        parityResult = 0;
-        parityValid = true;
+        java.util.Arrays.fill(state.regs, 0);
+        state.pc = mode32 ? entry & MASK32 : entry;
+        state.regs[RSP] = mode32 ? stackPointer & MASK32 : stackPointer;
+        state.cf = state.pf = state.af = state.zf = state.sf = state.of = state.df = false;
+        state.parityResult = 0;
+        state.parityValid = true;
     }
 
     @Override
     public long register(int index) {
-        return regs[index];
+        return state.regs[index];
     }
 
     private static long widthMask(int width) {
@@ -298,7 +322,7 @@ public final class X86Cpu extends AbstractCpu {
 
     private final ModRM decodedModRM = new ModRM();
 
-    private ModRM decodeModRM(Decoder d, int rexBits) {
+    private ModRM decodeModRM(State st, Decoder d, int rexBits) {
         int m = d.u8();
         int mod = m >>> 6;
         int reg = ((m >>> 3) & 7) | ((rexBits & 4) != 0 ? 8 : 0);
@@ -326,10 +350,10 @@ public final class X86Cpu extends AbstractCpu {
             boolean noIndex = indexLow == 4 && rexX == 0;
             boolean noBase = baseLow == 5 && mod == 0;
             if (!noBase) {
-                addr += regs[base];
+                addr += st.regs[base];
             }
             if (!noIndex) {
-                addr += regs[index] << scale;
+                addr += st.regs[index] << scale;
             }
             if (mod == 0) {
                 if (noBase) {
@@ -349,7 +373,7 @@ public final class X86Cpu extends AbstractCpu {
             rm.address = (int) d.u32();
             return decodedModRM;
         } else {
-            addr = regs[rmLow | rexB];
+            addr = st.regs[rmLow | rexB];
             if (mod == 1) {
                 addr += (byte) d.u8();
             } else if (mod == 2) {
@@ -371,46 +395,46 @@ public final class X86Cpu extends AbstractCpu {
         return address;
     }
 
-    private long readReg(int reg, int width) {
+    private long readReg(State st, int reg, int width) {
         int index = reg & 15;
-        long value = regs[index];
+        long value = st.regs[index];
         if (width == 4) return value & MASK32;
         if (width == 8) return value;
         if (width == 2) return value & 0xFFFFL;
         if (width == 1) {
-            if (!rexPresent && reg >= 4 && reg <= 7) {
-                return (regs[(reg - 4) & 15] >>> 8) & 0xFF;
+            if (!st.rexPresent && reg >= 4 && reg <= 7) {
+                return (st.regs[(reg - 4) & 15] >>> 8) & 0xFF;
             }
             return value & 0xFFL;
         }
         return value & widthMask(width);
     }
 
-    private void writeReg(int reg, int width, long value) {
+    private void writeReg(State st, int reg, int width, long value) {
         int index = reg & 15;
         if (width == 4) {
-            regs[index] = value & MASK32; // 32-bit writes clear the upper half
+            st.regs[index] = value & MASK32; // 32-bit writes clear the upper half
             return;
         }
         if (width == 8) {
-            regs[index] = value;
+            st.regs[index] = value;
             return;
         }
         if (width == 2) {
-            regs[index] = (regs[index] & ~0xFFFFL) | (value & 0xFFFFL);
+            st.regs[index] = (st.regs[index] & ~0xFFFFL) | (value & 0xFFFFL);
             return;
         }
         if (width == 1) {
-            if (!rexPresent && reg >= 4 && reg <= 7) {
+            if (!st.rexPresent && reg >= 4 && reg <= 7) {
                 int base = (reg - 4) & 15;
-                regs[base] = (regs[base] & ~0xFF00L) | ((value & 0xFFL) << 8);
+                st.regs[base] = (st.regs[base] & ~0xFF00L) | ((value & 0xFFL) << 8);
             } else {
-                regs[index] = (regs[index] & ~0xFFL) | (value & 0xFFL);
+                st.regs[index] = (st.regs[index] & ~0xFFL) | (value & 0xFFL);
             }
             return;
         }
         long mask = widthMask(width);
-        regs[index] = value & mask;
+        st.regs[index] = value & mask;
     }
 
     private long readMemory(long address, int width) {
@@ -494,27 +518,27 @@ public final class X86Cpu extends AbstractCpu {
         }
     }
 
-    private long resolveDecodedAddress(Decoded e) {
+    private long resolveDecodedAddress(State st, Decoded e) {
         long address = e.disp;
         if (e.ripRelative) {
             address += e.nextPc;
         } else {
-            if (e.hasBase) address += regs[e.base & 15];
-            if (e.hasIndex) address += regs[e.index & 15] << e.scale;
+            if (e.hasBase) address += st.regs[e.base & 15];
+            if (e.hasIndex) address += st.regs[e.index & 15] << e.scale;
         }
         return address & e.addrMask;
     }
 
-    private long readOperand(Decoded e, int width) {
-        if (!e.hasMem) return readReg(e.rmReg, width);
-        return readMemory(resolveDecodedAddress(e), width);
+    private long readOperand(State st, Decoded e, int width) {
+        if (!e.hasMem) return readReg(st, e.rmReg, width);
+        return readMemory(resolveDecodedAddress(st, e), width);
     }
 
-    private void writeOperand(Decoded e, int width, long value) {
+    private void writeOperand(State st, Decoded e, int width, long value) {
         if (!e.hasMem) {
-            writeReg(e.rmReg, width, value);
+            writeReg(st, e.rmReg, width, value);
         } else {
-            writeMemory(resolveDecodedAddress(e), width, value);
+            writeMemory(resolveDecodedAddress(st, e), width, value);
         }
     }
 
@@ -1023,107 +1047,107 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     @HostCompilerDirectives.BytecodeInterpreterSwitch
-    private void executeDecoded(Decoded e) {
-        rexPresent = e.rexPresentByte;
+    private void executeDecoded(State st, Decoded e) {
+        st.rexPresent = e.rexPresentByte;
         switch (HostCompilerDirectives.markThreadedSwitch(e.kind)) {
-            case K_NOP -> pc = e.nextPc;
+            case K_NOP -> st.pc = e.nextPc;
             case K_MOV_RM_R -> {
                 int width = e.width;
                 if (width == 4) {
                     if (!e.hasMem) {
-                        regs[e.rmReg & 15] = regs[e.reg & 15] & MASK32;
+                        st.regs[e.rmReg & 15] = st.regs[e.reg & 15] & MASK32;
                     } else {
-                        writeMemory(resolveDecodedAddress(e), 4, regs[e.reg & 15]);
+                        writeMemory(resolveDecodedAddress(st, e), 4, st.regs[e.reg & 15]);
                     }
                 } else if (width == 8) {
                     if (!e.hasMem) {
-                        regs[e.rmReg & 15] = regs[e.reg & 15];
+                        st.regs[e.rmReg & 15] = st.regs[e.reg & 15];
                     } else {
-                        writeMemory(resolveDecodedAddress(e), 8, regs[e.reg & 15]);
+                        writeMemory(resolveDecodedAddress(st, e), 8, st.regs[e.reg & 15]);
                     }
                 } else {
-                    writeOperand(e, width, readReg(e.reg, width));
+                    writeOperand(st, e, width, readReg(st, e.reg, width));
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_MOV_R_RM -> {
                 int width = e.width;
                 if (width == 4) {
                     if (!e.hasMem) {
-                        regs[e.reg & 15] = regs[e.rmReg & 15] & MASK32;
+                        st.regs[e.reg & 15] = st.regs[e.rmReg & 15] & MASK32;
                     } else {
-                        regs[e.reg & 15] = readMemory(resolveDecodedAddress(e), 4);
+                        st.regs[e.reg & 15] = readMemory(resolveDecodedAddress(st, e), 4);
                     }
                 } else if (width == 8) {
                     if (!e.hasMem) {
-                        regs[e.reg & 15] = regs[e.rmReg & 15];
+                        st.regs[e.reg & 15] = st.regs[e.rmReg & 15];
                     } else {
-                        regs[e.reg & 15] = readMemory(resolveDecodedAddress(e), 8);
+                        st.regs[e.reg & 15] = readMemory(resolveDecodedAddress(st, e), 8);
                     }
                 } else {
-                    writeReg(e.reg, width, readOperand(e, width));
+                    writeReg(st, e.reg, width, readOperand(st, e, width));
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_ALU_RM_R -> {
                 int width = e.width;
                 long result;
                 if (width == 4) {
                     int rm = e.rmReg & 15;
-                    long right = regs[e.reg & 15] & MASK32;
+                    long right = st.regs[e.reg & 15] & MASK32;
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, regs[rm] & MASK32, right, 4);
-                        if (e.aluOp != 7) regs[rm] = result;
+                        result = alu(st, e.aluOp, st.regs[rm] & MASK32, right, 4);
+                        if (e.aluOp != 7) st.regs[rm] = result;
                     } else {
-                        long address = resolveDecodedAddress(e);
-                        result = alu(e.aluOp, readMemory(address, 4), right, 4);
+                        long address = resolveDecodedAddress(st, e);
+                        result = alu(st, e.aluOp, readMemory(address, 4), right, 4);
                         if (e.aluOp != 7) writeMemory(address, 4, result);
                     }
                 } else if (width == 8) {
                     int rm = e.rmReg & 15;
-                    long right = regs[e.reg & 15];
+                    long right = st.regs[e.reg & 15];
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, regs[rm], right, 8);
-                        if (e.aluOp != 7) regs[rm] = result;
+                        result = alu(st, e.aluOp, st.regs[rm], right, 8);
+                        if (e.aluOp != 7) st.regs[rm] = result;
                     } else {
-                        long address = resolveDecodedAddress(e);
-                        result = alu(e.aluOp, readMemory(address, 8), right, 8);
+                        long address = resolveDecodedAddress(st, e);
+                        result = alu(st, e.aluOp, readMemory(address, 8), right, 8);
                         if (e.aluOp != 7) writeMemory(address, 8, result);
                     }
                 } else {
-                    long left = readOperand(e, width);
-                    result = alu(e.aluOp, left, readReg(e.reg, width), width);
-                    if (e.aluOp != 7) writeOperand(e, width, result);
+                    long left = readOperand(st, e, width);
+                    result = alu(st, e.aluOp, left, readReg(st, e.reg, width), width);
+                    if (e.aluOp != 7) writeOperand(st, e, width, result);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_ALU_R_RM -> {
                 int width = e.width;
                 long result;
                 if (width == 4) {
                     int reg = e.reg & 15;
-                    long left = regs[reg] & MASK32;
+                    long left = st.regs[reg] & MASK32;
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, left, regs[e.rmReg & 15] & MASK32, 4);
+                        result = alu(st, e.aluOp, left, st.regs[e.rmReg & 15] & MASK32, 4);
                     } else {
-                        result = alu(e.aluOp, left, readMemory(resolveDecodedAddress(e), 4), 4);
+                        result = alu(st, e.aluOp, left, readMemory(resolveDecodedAddress(st, e), 4), 4);
                     }
-                    if (e.aluOp != 7) regs[reg] = result;
+                    if (e.aluOp != 7) st.regs[reg] = result;
                 } else if (width == 8) {
                     int reg = e.reg & 15;
-                    long left = regs[reg];
+                    long left = st.regs[reg];
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, left, regs[e.rmReg & 15], 8);
+                        result = alu(st, e.aluOp, left, st.regs[e.rmReg & 15], 8);
                     } else {
-                        result = alu(e.aluOp, left, readMemory(resolveDecodedAddress(e), 8), 8);
+                        result = alu(st, e.aluOp, left, readMemory(resolveDecodedAddress(st, e), 8), 8);
                     }
-                    if (e.aluOp != 7) regs[reg] = result;
+                    if (e.aluOp != 7) st.regs[reg] = result;
                 } else {
-                    long right = readOperand(e, width);
-                    result = alu(e.aluOp, readReg(e.reg, width), right, width);
-                    if (e.aluOp != 7) writeReg(e.reg, width, result);
+                    long right = readOperand(st, e, width);
+                    result = alu(st, e.aluOp, readReg(st, e.reg, width), right, width);
+                    if (e.aluOp != 7) writeReg(st, e.reg, width, result);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_ALU_R_IMM -> {
                 int width = e.width;
@@ -1131,339 +1155,339 @@ public final class X86Cpu extends AbstractCpu {
                 if (width == 4) {
                     int rm = e.rmReg & 15;
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, regs[rm] & MASK32, e.imm, 4);
-                        if (e.aluOp != 7) regs[rm] = result;
+                        result = alu(st, e.aluOp, st.regs[rm] & MASK32, e.imm, 4);
+                        if (e.aluOp != 7) st.regs[rm] = result;
                     } else {
-                        long address = resolveDecodedAddress(e);
-                        result = alu(e.aluOp, readMemory(address, 4), e.imm, 4);
+                        long address = resolveDecodedAddress(st, e);
+                        result = alu(st, e.aluOp, readMemory(address, 4), e.imm, 4);
                         if (e.aluOp != 7) writeMemory(address, 4, result);
                     }
                 } else if (width == 8) {
                     int rm = e.rmReg & 15;
                     if (!e.hasMem) {
-                        result = alu(e.aluOp, regs[rm], e.imm, 8);
-                        if (e.aluOp != 7) regs[rm] = result;
+                        result = alu(st, e.aluOp, st.regs[rm], e.imm, 8);
+                        if (e.aluOp != 7) st.regs[rm] = result;
                     } else {
-                        long address = resolveDecodedAddress(e);
-                        result = alu(e.aluOp, readMemory(address, 8), e.imm, 8);
+                        long address = resolveDecodedAddress(st, e);
+                        result = alu(st, e.aluOp, readMemory(address, 8), e.imm, 8);
                         if (e.aluOp != 7) writeMemory(address, 8, result);
                     }
                 } else {
-                    long left = readOperand(e, width);
-                    result = alu(e.aluOp, left, e.imm, width);
-                    if (e.aluOp != 7) writeOperand(e, width, result);
+                    long left = readOperand(st, e, width);
+                    result = alu(st, e.aluOp, left, e.imm, width);
+                    if (e.aluOp != 7) writeOperand(st, e, width, result);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_ALU_ACC_IMM -> {
                 int width = e.width;
-                long result = alu(e.aluOp, readReg(RAX, width), e.imm, width);
-                if (e.aluOp != 7) writeReg(RAX, width, result);
-                pc = e.nextPc;
+                long result = alu(st, e.aluOp, readReg(st, RAX, width), e.imm, width);
+                if (e.aluOp != 7) writeReg(st, RAX, width, result);
+                st.pc = e.nextPc;
             }
             case K_TEST_RM_R -> {
                 int width = e.width;
                 if (width == 4) {
-                    long left = e.hasMem ? readMemory(resolveDecodedAddress(e), 4)
-                            : regs[e.rmReg & 15] & MASK32;
-                    alu(4, left, regs[e.reg & 15] & MASK32, 4);
+                    long left = e.hasMem ? readMemory(resolveDecodedAddress(st, e), 4)
+                            : st.regs[e.rmReg & 15] & MASK32;
+                    alu(st, 4, left, st.regs[e.reg & 15] & MASK32, 4);
                 } else if (width == 8) {
-                    long left = e.hasMem ? readMemory(resolveDecodedAddress(e), 8)
-                            : regs[e.rmReg & 15];
-                    alu(4, left, regs[e.reg & 15], 8);
+                    long left = e.hasMem ? readMemory(resolveDecodedAddress(st, e), 8)
+                            : st.regs[e.rmReg & 15];
+                    alu(st, 4, left, st.regs[e.reg & 15], 8);
                 } else {
-                    long left = readOperand(e, width);
-                    testValue(left, readReg(e.reg, width), width);
+                    long left = readOperand(st, e, width);
+                    testValue(st, left, readReg(st, e.reg, width), width);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_TEST_RM_IMM -> {
                 int width = e.width;
-                long left = readOperand(e, width);
-                testValue(left, e.imm, width);
-                pc = e.nextPc;
+                long left = readOperand(st, e, width);
+                testValue(st, left, e.imm, width);
+                st.pc = e.nextPc;
             }
             case K_TEST_ACC_IMM -> {
-                testValue(readReg(RAX, e.width), e.imm, e.width);
-                pc = e.nextPc;
+                testValue(st, readReg(st, RAX, e.width), e.imm, e.width);
+                st.pc = e.nextPc;
             }
             case K_MOV_R_IMM -> {
                 if (e.width == 4) {
-                    regs[e.reg & 15] = e.imm & MASK32;
+                    st.regs[e.reg & 15] = e.imm & MASK32;
                 } else if (e.width == 8) {
-                    regs[e.reg & 15] = e.imm;
+                    st.regs[e.reg & 15] = e.imm;
                 } else {
-                    writeReg(e.reg, e.width, e.imm);
+                    writeReg(st, e.reg, e.width, e.imm);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_MOV_R8_IMM -> {
-                writeReg(e.reg, 1, e.imm);
-                pc = e.nextPc;
+                writeReg(st, e.reg, 1, e.imm);
+                st.pc = e.nextPc;
             }
             case K_MOV_RM_IMM -> {
-                writeOperand(e, e.width, e.imm);
-                pc = e.nextPc;
+                writeOperand(st, e, e.width, e.imm);
+                st.pc = e.nextPc;
             }
             case K_LEA -> {
-                writeReg(e.reg, e.width, resolveDecodedAddress(e));
-                pc = e.nextPc;
+                writeReg(st, e.reg, e.width, resolveDecodedAddress(st, e));
+                st.pc = e.nextPc;
             }
             case K_INCDEC -> {
                 int width = e.width;
-                long value = readOperand(e, width);
-                writeOperand(e, width, incDec(value, width, e.aluOp != 0));
-                pc = e.nextPc;
+                long value = readOperand(st, e, width);
+                writeOperand(st, e, width, incDec(st, value, width, e.aluOp != 0));
+                st.pc = e.nextPc;
             }
             case K_PUSH_R -> {
-                push(readReg(e.reg, e.width));
-                pc = e.nextPc;
+                push(st, readReg(st, e.reg, e.width));
+                st.pc = e.nextPc;
             }
             case K_POP_R -> {
-                writeReg(e.reg, e.width, pop());
-                pc = e.nextPc;
+                writeReg(st, e.reg, e.width, pop(st));
+                st.pc = e.nextPc;
             }
             case K_PUSH_IMM -> {
-                push(e.imm);
-                pc = e.nextPc;
+                push(st, e.imm);
+                st.pc = e.nextPc;
             }
             case K_PUSH_RM -> {
-                push(readOperand(e, e.width));
-                pc = e.nextPc;
+                push(st, readOperand(st, e, e.width));
+                st.pc = e.nextPc;
             }
             case K_POP_RM -> {
-                long value = pop();
-                writeOperand(e, e.width, value);
-                pc = e.nextPc;
+                long value = pop(st);
+                writeOperand(st, e, e.width, value);
+                st.pc = e.nextPc;
             }
             case K_CALL_REL -> {
-                push(e.nextPc);
-                pc = e.imm;
+                push(st, e.nextPc);
+                st.pc = e.imm;
             }
             case K_CALL_RM -> {
-                long target = readOperand(e, e.width);
-                push(e.nextPc);
-                pc = target;
+                long target = readOperand(st, e, e.width);
+                push(st, e.nextPc);
+                st.pc = target;
             }
-            case K_JMP_REL -> pc = e.imm;
-            case K_JMP_RM -> pc = readOperand(e, e.width);
-            case K_JCC_REL -> pc = jcc(e.aluOp) ? e.imm : e.nextPc;
-            case K_RET -> pc = pop();
+            case K_JMP_REL -> st.pc = e.imm;
+            case K_JMP_RM -> st.pc = readOperand(st, e, e.width);
+            case K_JCC_REL -> st.pc = jcc(st, e.aluOp) ? e.imm : e.nextPc;
+            case K_RET -> st.pc = pop(st);
             case K_RET_IMM -> {
-                long target = pop();
-                regs[RSP] = (regs[RSP] + e.imm) & (mode32 ? MASK32 : -1L);
-                pc = target;
+                long target = pop(st);
+                st.regs[RSP] = (st.regs[RSP] + e.imm) & (mode32 ? MASK32 : -1L);
+                st.pc = target;
             }
             case K_LEAVE -> {
-                regs[RSP] = mode32 ? regs[RBP] & MASK32 : regs[RBP];
-                writeReg(RBP, e.width, pop());
-                pc = e.nextPc;
+                st.regs[RSP] = mode32 ? st.regs[RBP] & MASK32 : st.regs[RBP];
+                writeReg(st, RBP, e.width, pop(st));
+                st.pc = e.nextPc;
             }
             case K_SHIFT_IMM, K_SHIFT_CL, K_SHIFT_1 -> {
                 int width = e.width;
-                long value = readOperand(e, width);
+                long value = readOperand(st, e, width);
                 int count = e.kind == K_SHIFT_IMM ? (int) e.imm
-                        : e.kind == K_SHIFT_CL ? (int) (regs[RCX] & 0xFF) : 1;
-                writeOperand(e, width, shift(e.aluOp, width, value, count));
-                pc = e.nextPc;
+                        : e.kind == K_SHIFT_CL ? (int) (st.regs[RCX] & 0xFF) : 1;
+                writeOperand(st, e, width, shift(st, e.aluOp, width, value, count));
+                st.pc = e.nextPc;
             }
             case K_IMUL_R_RM -> {
                 int width = e.width;
-                writeReg(e.reg, width, imulTwo(readReg(e.reg, width), readOperand(e, width), width));
-                pc = e.nextPc;
+                writeReg(st, e.reg, width, imulTwo(st, readReg(st, e.reg, width), readOperand(st, e, width), width));
+                st.pc = e.nextPc;
             }
             case K_IMUL_R_RM_IMM -> {
                 int width = e.width;
-                writeReg(e.reg, width, imulTwo(readOperand(e, width), e.imm, width));
-                pc = e.nextPc;
+                writeReg(st, e.reg, width, imulTwo(st, readOperand(st, e, width), e.imm, width));
+                st.pc = e.nextPc;
             }
             case K_GROUP3 -> {
                 int width = e.width;
-                long value = readOperand(e, width);
+                long value = readOperand(st, e, width);
                 switch (e.aluOp) {
-                    case 2 -> writeOperand(e, width, ~value);
-                    case 3 -> writeOperand(e, width, alu(5, 0, value, width));
-                    case 4 -> multiplyOne(width, value, false);
-                    case 5 -> multiplyOne(width, value, true);
-                    case 6 -> divide(width, value, false);
-                    default -> divide(width, value, true);
+                    case 2 -> writeOperand(st, e, width, ~value);
+                    case 3 -> writeOperand(st, e, width, alu(st, 5, 0, value, width));
+                    case 4 -> multiplyOne(st, width, value, false);
+                    case 5 -> multiplyOne(st, width, value, true);
+                    case 6 -> divide(st, width, value, false);
+                    default -> divide(st, width, value, true);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_MOVZX_SX -> {
                 int sourceWidth = (e.aluOp == 0xB6 || e.aluOp == 0xBE) ? 1 : 2;
                 long value;
                 if (!e.hasMem) {
-                    value = sourceWidth == 1 ? readReg(e.rmReg, 1)
-                            : regs[e.rmReg & 15] & 0xFFFFL;
+                    value = sourceWidth == 1 ? readReg(st, e.rmReg, 1)
+                            : st.regs[e.rmReg & 15] & 0xFFFFL;
                 } else {
-                    value = readOperand(e, sourceWidth);
+                    value = readOperand(st, e, sourceWidth);
                 }
                 if (e.aluOp == 0xBE) {
                     value = (byte) value;
                 } else if (e.aluOp == 0xBF) {
                     value = (short) value;
                 }
-                writeReg(e.reg, e.width, value);
-                pc = e.nextPc;
+                writeReg(st, e.reg, e.width, value);
+                st.pc = e.nextPc;
             }
             case K_MOVSXD -> {
-                long value = (int) readOperand(e, 4);
-                writeReg(e.reg, e.width, value);
-                pc = e.nextPc;
+                long value = (int) readOperand(st, e, 4);
+                writeReg(st, e.reg, e.width, value);
+                st.pc = e.nextPc;
             }
             case K_SETCC -> {
-                writeOperand(e, 1, jcc(e.aluOp) ? 1 : 0);
-                pc = e.nextPc;
+                writeOperand(st, e, 1, jcc(st, e.aluOp) ? 1 : 0);
+                st.pc = e.nextPc;
             }
             case K_CMOVCC -> {
                 // The source is always read, and a 32-bit CMOV always clears the upper half.
-                long value = readOperand(e, e.width);
-                writeReg(e.reg, e.width, jcc(e.aluOp) ? value : readReg(e.reg, e.width));
-                pc = e.nextPc;
+                long value = readOperand(st, e, e.width);
+                writeReg(st, e.reg, e.width, jcc(st, e.aluOp) ? value : readReg(st, e.reg, e.width));
+                st.pc = e.nextPc;
             }
-            case K_SYSCALL -> syscall64(e.nextPc);
+            case K_SYSCALL -> syscall64(st, e.nextPc);
             case K_INT80 -> {
-                long result = syscalls.dispatch(Arch.X86_32, regs[RAX] & MASK32,
-                        regs[3], regs[RCX], regs[RDX], regs[RSI], regs[RDI], regs[RBP]);
-                writeReg(RAX, 4, result);
-                pc = e.nextPc;
+                long result = syscalls.dispatch(Arch.X86_32, st.regs[RAX] & MASK32,
+                        st.regs[3], st.regs[RCX], st.regs[RDX], st.regs[RSI], st.regs[RDI], st.regs[RBP]);
+                writeReg(st, RAX, 4, result);
+                st.pc = e.nextPc;
             }
             case K_EXTEND_RAX -> {
                 if (e.aluOp == 8) {
-                    regs[RAX] = (int) regs[RAX];
+                    st.regs[RAX] = (int) st.regs[RAX];
                 } else if (e.aluOp == 2) {
-                    writeReg(RAX, 2, (byte) regs[RAX]);
+                    writeReg(st, RAX, 2, (byte) st.regs[RAX]);
                 } else {
-                    writeReg(RAX, 4, (short) regs[RAX]);
+                    writeReg(st, RAX, 4, (short) st.regs[RAX]);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_CQO -> {
                 if (e.aluOp == 8) {
-                    regs[RDX] = regs[RAX] >> 63;
+                    st.regs[RDX] = st.regs[RAX] >> 63;
                 } else if (e.aluOp == 2) {
-                    writeReg(RDX, 2, ((short) regs[RAX]) >> 15);
+                    writeReg(st, RDX, 2, ((short) st.regs[RAX]) >> 15);
                 } else {
-                    writeReg(RDX, 4, ((int) regs[RAX]) >> 31);
+                    writeReg(st, RDX, 4, ((int) st.regs[RAX]) >> 31);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_LOOP -> {
                 boolean take;
                 if (e.aluOp == 0xE3) {
-                    take = readReg(RCX, mode32 ? 4 : 8) == 0;
+                    take = readReg(st, RCX, mode32 ? 4 : 8) == 0;
                 } else {
-                    long count = readReg(RCX, mode32 ? 4 : 8) - 1;
-                    writeReg(RCX, mode32 ? 4 : 8, count);
+                    long count = readReg(st, RCX, mode32 ? 4 : 8) - 1;
+                    writeReg(st, RCX, mode32 ? 4 : 8, count);
                     boolean notZero = count != 0;
                     take = switch (e.aluOp) {
-                        case 0xE0 -> notZero && !zf;
-                        case 0xE1 -> notZero && zf;
+                        case 0xE0 -> notZero && !st.zf;
+                        case 0xE1 -> notZero && st.zf;
                         default -> notZero;
                     };
                 }
-                pc = take ? e.imm : e.nextPc;
+                st.pc = take ? e.imm : e.nextPc;
             }
             case K_XCHG_R -> {
                 int width = e.width;
-                long a = readReg(RAX, width);
-                long b = readReg(e.reg, width);
-                writeReg(RAX, width, b);
-                writeReg(e.reg, width, a);
-                pc = e.nextPc;
+                long a = readReg(st, RAX, width);
+                long b = readReg(st, e.reg, width);
+                writeReg(st, RAX, width, b);
+                writeReg(st, e.reg, width, a);
+                st.pc = e.nextPc;
             }
             case K_XCHG_RM_R -> {
                 int width = e.width;
-                long a = readOperand(e, width);
-                long b = readReg(e.reg, width);
-                writeOperand(e, width, b);
-                writeReg(e.reg, width, a);
-                pc = e.nextPc;
+                long a = readOperand(st, e, width);
+                long b = readReg(st, e.reg, width);
+                writeOperand(st, e, width, b);
+                writeReg(st, e.reg, width, a);
+                st.pc = e.nextPc;
             }
             case K_PUSH_FLAGS -> {
-                push(flagsWord());
-                pc = e.nextPc;
+                push(st, flagsWord(st));
+                st.pc = e.nextPc;
             }
             case K_POP_FLAGS -> {
-                setFlagsFromWord(pop());
-                pc = e.nextPc;
+                setFlagsFromWord(st, pop(st));
+                st.pc = e.nextPc;
             }
             case K_BSWAP -> {
                 int width = e.width;
-                long value = readReg(e.reg, width);
+                long value = readReg(st, e.reg, width);
                 long result = 0;
                 for (int i = 0; i < width; i++) {
                     result |= ((value >>> (8 * i)) & 0xFF) << (8 * (width - 1 - i));
                 }
-                writeReg(e.reg, width, result);
-                pc = e.nextPc;
+                writeReg(st, e.reg, width, result);
+                st.pc = e.nextPc;
             }
             case K_BSF_BSR -> {
-                long value = readOperand(e, e.width);
+                long value = readOperand(st, e, e.width);
                 if (value == 0) {
-                    zf = true;
+                    st.zf = true;
                 } else {
-                    zf = false;
+                    st.zf = false;
                     int index = e.aluOp == 0xBC ? Long.numberOfTrailingZeros(value)
                             : 63 - Long.numberOfLeadingZeros(value);
-                    writeReg(e.reg, e.width, index);
+                    writeReg(st, e.reg, e.width, index);
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_BT -> {
                 int width = e.width;
                 int bits = width * 8;
-                long value = readReg(e.rmReg, width);
-                int bit = (int) (readReg(e.reg, width) & (bits - 1));
-                cf = ((value >>> bit) & 1) != 0;
+                long value = readReg(st, e.rmReg, width);
+                int bit = (int) (readReg(st, e.reg, width) & (bits - 1));
+                st.cf = ((value >>> bit) & 1) != 0;
                 if (e.aluOp == 0xAB) {
-                    writeReg(e.rmReg, width, value | (1L << bit));
+                    writeReg(st, e.rmReg, width, value | (1L << bit));
                 } else if (e.aluOp == 0xB3) {
-                    writeReg(e.rmReg, width, value & ~(1L << bit));
+                    writeReg(st, e.rmReg, width, value & ~(1L << bit));
                 } else if (e.aluOp == 0xBB) {
-                    writeReg(e.rmReg, width, value ^ (1L << bit));
+                    writeReg(st, e.rmReg, width, value ^ (1L << bit));
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_BT_IMM -> {
                 int width = e.width;
                 int bit = (int) e.imm;
-                long value = readReg(e.rmReg, width);
-                cf = ((value >>> bit) & 1) != 0;
+                long value = readReg(st, e.rmReg, width);
+                st.cf = ((value >>> bit) & 1) != 0;
                 int group = e.reg & 7;
                 if (group == 5) {
-                    writeReg(e.rmReg, width, value | (1L << bit));
+                    writeReg(st, e.rmReg, width, value | (1L << bit));
                 } else if (group == 6) {
-                    writeReg(e.rmReg, width, value & ~(1L << bit));
+                    writeReg(st, e.rmReg, width, value & ~(1L << bit));
                 } else if (group == 7) {
-                    writeReg(e.rmReg, width, value ^ (1L << bit));
+                    writeReg(st, e.rmReg, width, value ^ (1L << bit));
                 }
-                pc = e.nextPc;
+                st.pc = e.nextPc;
             }
             case K_MOV_MOFFS_LOAD -> {
-                writeReg(RAX, e.width, readMemory(e.imm, e.width));
-                pc = e.nextPc;
+                writeReg(st, RAX, e.width, readMemory(e.imm, e.width));
+                st.pc = e.nextPc;
             }
             case K_MOV_MOFFS_STORE -> {
-                writeMemory(e.imm, e.width, readReg(RAX, e.width));
-                pc = e.nextPc;
+                writeMemory(e.imm, e.width, readReg(st, RAX, e.width));
+                st.pc = e.nextPc;
             }
             case K_SHIFT_DOUBLE -> {
                 int width = e.width;
-                int count = (e.aluOp & 1) == 0 ? (int) e.imm : (int) regs[RCX];
-                writeOperand(e, width, shiftDouble(e.aluOp >= 0xAC, width,
-                        readOperand(e, width), readReg(e.reg, width), count));
-                pc = e.nextPc;
+                int count = (e.aluOp & 1) == 0 ? (int) e.imm : (int) st.regs[RCX];
+                writeOperand(st, e, width, shiftDouble(st, e.aluOp >= 0xAC, width,
+                        readOperand(st, e, width), readReg(st, e.reg, width), count));
+                st.pc = e.nextPc;
             }
-            case K_STRING -> stringInstruction(e.aluOp, e.width, (int) e.imm, e.addr32, e.disp, e.nextPc);
+            case K_STRING -> stringInstruction(st, e.aluOp, e.width, (int) e.imm, e.addr32, e.disp, e.nextPc);
             case K_DIRECTION_FLAG -> {
-                df = e.aluOp == 0xFD;
-                pc = e.nextPc;
+                st.df = e.aluOp == 0xFD;
+                st.pc = e.nextPc;
             }
             case K_CARRY_FLAG -> {
-                setCarryFlag(e.aluOp);
-                pc = e.nextPc;
+                setCarryFlag(st, e.aluOp);
+                st.pc = e.nextPc;
             }
             default -> throw new IllegalStateException();
         }
@@ -1474,72 +1498,72 @@ public final class X86Cpu extends AbstractCpu {
      * bounded number of iterations and leaves pc on itself until it is done, so
      * faults see precise registers and the step limit still applies.
      */
-    private void stringInstruction(int op, int width, int repeat, boolean address32, long at, long next) {
+    private void stringInstruction(State st, int op, int width, int repeat, boolean address32, long at, long next) {
         long mask = address32 ? MASK32 : -1L;
-        long delta = df ? -width : width;
+        long delta = st.df ? -width : width;
         for (int i = 0; i < STRING_CHUNK; i++) {
-            if (repeat != 0 && (regs[RCX] & mask) == 0) {
-                pc = next;
+            if (repeat != 0 && (st.regs[RCX] & mask) == 0) {
+                st.pc = next;
                 return;
             }
-            long source = regs[RSI] & mask;
-            long target = regs[RDI] & mask;
+            long source = st.regs[RSI] & mask;
+            long target = st.regs[RDI] & mask;
             int kind = op & 0xFE;
             switch (kind) {
                 case 0xA4 -> writeMemory(target, width, readMemory(source, width));       // MOVS
-                case 0xA6 -> alu(7, readMemory(source, width), readMemory(target, width), width); // CMPS
-                case 0xAA -> writeMemory(target, width, readReg(RAX, width));             // STOS
-                case 0xAC -> writeReg(RAX, width, readMemory(source, width));             // LODS
-                default -> alu(7, readReg(RAX, width), readMemory(target, width), width); // SCAS
+                case 0xA6 -> alu(st, 7, readMemory(source, width), readMemory(target, width), width); // CMPS
+                case 0xAA -> writeMemory(target, width, readReg(st, RAX, width));             // STOS
+                case 0xAC -> writeReg(st, RAX, width, readMemory(source, width));             // LODS
+                default -> alu(st, 7, readReg(st, RAX, width), readMemory(target, width), width); // SCAS
             }
             if (kind == 0xA4 || kind == 0xA6 || kind == 0xAC) {
-                regs[RSI] = (source + delta) & mask;
+                st.regs[RSI] = (source + delta) & mask;
             }
             if (kind != 0xAC) {
-                regs[RDI] = (target + delta) & mask;
+                st.regs[RDI] = (target + delta) & mask;
             }
             if (repeat == 0) {
-                pc = next;
+                st.pc = next;
                 return;
             }
-            regs[RCX] = ((regs[RCX] & mask) - 1) & mask;
+            st.regs[RCX] = ((st.regs[RCX] & mask) - 1) & mask;
             boolean compares = kind == 0xA6 || kind == 0xAE;
-            if (compares && zf != (repeat == 0xF3)) { // REPE stops on ZF=0, REPNE on ZF=1
-                pc = next;
+            if (compares && st.zf != (repeat == 0xF3)) { // REPE stops on ZF=0, REPNE on ZF=1
+                st.pc = next;
                 return;
             }
         }
-        pc = at;
+        st.pc = at;
     }
 
-    private void syscall64(long next) {
-        long result = syscalls.dispatch(Arch.X86_64, regs[RAX],
-                regs[RDI], regs[RSI], regs[RDX], regs[10], regs[8], regs[9]);
-        regs[RCX] = next;
-        regs[11] = flagsWord();
+    private void syscall64(State st, long next) {
+        long result = syscalls.dispatch(Arch.X86_64, st.regs[RAX],
+                st.regs[RDI], st.regs[RSI], st.regs[RDX], st.regs[10], st.regs[8], st.regs[9]);
+        st.regs[RCX] = next;
+        st.regs[11] = flagsWord(st);
         if (syscalls.isDarwin()) { // Darwin flags errors in CF and returns a positive errno
-            cf = SyscallHandler.isError(result);
-            result = cf ? -result : result;
+            st.cf = SyscallHandler.isError(result);
+            result = st.cf ? -result : result;
         }
-        regs[RAX] = result;
-        pc = next;
+        st.regs[RAX] = result;
+        st.pc = next;
     }
 
-    private void setCarryFlag(int opcode) {
-        cf = switch (opcode) {
-            case 0xF5 -> !cf;
+    private void setCarryFlag(State st, int opcode) {
+        st.cf = switch (opcode) {
+            case 0xF5 -> !st.cf;
             case 0xF8 -> false;
             default -> true;
         };
     }
 
-    private long readRM(RM rm, int width, Decoder d) {
-        return rm.isReg ? readReg(rm.reg, width) : readMemory(resolveAddress(rm, d), width);
+    private long readRM(State st, RM rm, int width, Decoder d) {
+        return rm.isReg ? readReg(st, rm.reg, width) : readMemory(resolveAddress(rm, d), width);
     }
 
-    private void writeRM(RM rm, int width, long value, Decoder d) {
+    private void writeRM(State st, RM rm, int width, long value, Decoder d) {
         if (rm.isReg) {
-            writeReg(rm.reg, width, value);
+            writeReg(st, rm.reg, width, value);
         } else {
             writeMemory(resolveAddress(rm, d), width, value);
         }
@@ -1549,69 +1573,69 @@ public final class X86Cpu extends AbstractCpu {
         return mode32 ? 4 : 8;
     }
 
-    private void push(long value) {
+    private void push(State st, long value) {
         int width = stackWord();
-        long sp = (regs[RSP] - width) & (mode32 ? MASK32 : -1L);
-        regs[RSP] = sp;
+        long sp = (st.regs[RSP] - width) & (mode32 ? MASK32 : -1L);
+        st.regs[RSP] = sp;
         writeMemory(sp, width, value);
     }
 
-    private long pop() {
+    private long pop(State st) {
         int width = stackWord();
-        long sp = regs[RSP];
+        long sp = st.regs[RSP];
         long value = readMemory(sp, width);
-        regs[RSP] = (sp + width) & (mode32 ? MASK32 : -1L);
+        st.regs[RSP] = (sp + width) & (mode32 ? MASK32 : -1L);
         return value;
     }
 
-    private long flagsWord() {
+    private long flagsWord(State st) {
         long value = 0x202;
-        if (cf) value |= 0x001;
-        if (parityFlag()) value |= 0x004;
-        if (af) value |= 0x010;
-        if (zf) value |= 0x040;
-        if (sf) value |= 0x080;
-        if (df) value |= 0x400;
-        if (of) value |= 0x800;
+        if (st.cf) value |= 0x001;
+        if (parityFlag(st)) value |= 0x004;
+        if (st.af) value |= 0x010;
+        if (st.zf) value |= 0x040;
+        if (st.sf) value |= 0x080;
+        if (st.df) value |= 0x400;
+        if (st.of) value |= 0x800;
         return value;
     }
 
-    private void setFlagsFromWord(long value) {
-        cf = (value & 0x001) != 0;
-        pf = (value & 0x004) != 0;
-        parityValid = true;
-        af = (value & 0x010) != 0;
-        zf = (value & 0x040) != 0;
-        sf = (value & 0x080) != 0;
-        df = (value & 0x400) != 0;
-        of = (value & 0x800) != 0;
+    private void setFlagsFromWord(State st, long value) {
+        st.cf = (value & 0x001) != 0;
+        st.pf = (value & 0x004) != 0;
+        st.parityValid = true;
+        st.af = (value & 0x010) != 0;
+        st.zf = (value & 0x040) != 0;
+        st.sf = (value & 0x080) != 0;
+        st.df = (value & 0x400) != 0;
+        st.of = (value & 0x800) != 0;
     }
 
-    private void setSZP(long result, int bits) {
-        zf = result == 0;
-        sf = ((result >>> (bits - 1)) & 1) != 0;
-        parityResult = result;
-        parityValid = false;
+    private void setSZP(State st, long result, int bits) {
+        st.zf = result == 0;
+        st.sf = ((result >>> (bits - 1)) & 1) != 0;
+        st.parityResult = result;
+        st.parityValid = false;
     }
 
-    private boolean parityFlag() {
-        if (!parityValid) {
-            pf = (Integer.bitCount((int) parityResult & 0xFF) & 1) == 0;
-            parityValid = true;
+    private boolean parityFlag(State st) {
+        if (!st.parityValid) {
+            st.pf = (Integer.bitCount((int) st.parityResult & 0xFF) & 1) == 0;
+            st.parityValid = true;
         }
-        return pf;
+        return st.pf;
     }
 
-    private boolean jcc(int cc) {
+    private boolean jcc(State st, int cc) {
         boolean condition = switch (cc >>> 1) {
-            case 0 -> of;
-            case 1 -> cf;
-            case 2 -> zf;
-            case 3 -> cf || zf;
-            case 4 -> sf;
-            case 5 -> parityFlag();
-            case 6 -> sf != of;
-            case 7 -> zf || (sf != of);
+            case 0 -> st.of;
+            case 1 -> st.cf;
+            case 2 -> st.zf;
+            case 3 -> st.cf || st.zf;
+            case 4 -> st.sf;
+            case 5 -> parityFlag(st);
+            case 6 -> st.sf != st.of;
+            case 7 -> st.zf || (st.sf != st.of);
             default -> throw new IllegalStateException();
         };
         return (cc & 1) != 0 ? !condition : condition;
@@ -1627,7 +1651,7 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     /** op: 0 ADD, 1 OR, 2 ADC, 3 SBB, 4 AND, 5 SUB, 6 XOR, 7 CMP. */
-    private long alu(int op, long a, long b, int width) {
+    private long alu(State st, int op, long a, long b, int width) {
         int bits = width * 8;
         long mask = widthMask(width);
         long sign = 1L << (bits - 1);
@@ -1635,7 +1659,7 @@ public final class X86Cpu extends AbstractCpu {
         b &= mask;
         long result;
         if (op == 0 || op == 2) { // ADD / ADC
-            long carryIn = (op == 2 && cf) ? 1 : 0;
+            long carryIn = (op == 2 && st.cf) ? 1 : 0;
             long b2 = b + carryIn;
             boolean newCf;
             if (width == 8) {
@@ -1649,12 +1673,12 @@ public final class X86Cpu extends AbstractCpu {
             }
             boolean newOf = ((~(a ^ b) & (a ^ result)) & sign) != 0;
             boolean newAf = ((a ^ b ^ result) & 0x10) != 0;
-            cf = newCf;
-            of = newOf;
-            af = newAf;
-            setSZP(result, bits);
+            st.cf = newCf;
+            st.of = newOf;
+            st.af = newAf;
+            setSZP(st, result, bits);
         } else if (op == 3 || op == 5 || op == 7) { // SBB / SUB / CMP
-            long borrow = (op == 3 && cf) ? 1 : 0;
+            long borrow = (op == 3 && st.cf) ? 1 : 0;
             boolean newCf;
             if (width == 8) {
                 result = a - b - borrow;
@@ -1666,10 +1690,10 @@ public final class X86Cpu extends AbstractCpu {
             }
             boolean newOf = (((a ^ b) & (a ^ result)) & sign) != 0;
             boolean newAf = ((a ^ b ^ result) & 0x10) != 0;
-            cf = newCf;
-            of = newOf;
-            af = newAf;
-            setSZP(result & mask, bits);
+            st.cf = newCf;
+            st.of = newOf;
+            st.af = newAf;
+            setSZP(st, result & mask, bits);
             result &= mask;
         } else { // AND / OR / XOR
             result = switch (op) {
@@ -1678,23 +1702,23 @@ public final class X86Cpu extends AbstractCpu {
                 case 6 -> a ^ b;
                 default -> throw new IllegalStateException();
             } & mask;
-            cf = false;
-            of = false;
-            af = false;
-            setSZP(result, bits);
+            st.cf = false;
+            st.of = false;
+            st.af = false;
+            setSZP(st, result, bits);
         }
         return result & mask;
     }
 
-    private long incDec(long value, int width, boolean decrement) {
-        boolean savedCf = cf;
-        long result = decrement ? alu(5, value, 1, width) : alu(0, value, 1, width);
-        cf = savedCf;
+    private long incDec(State st, long value, int width, boolean decrement) {
+        boolean savedCf = st.cf;
+        long result = decrement ? alu(st, 5, value, 1, width) : alu(st, 0, value, 1, width);
+        st.cf = savedCf;
         return result;
     }
 
-    private void testValue(long a, long b, int width) {
-        alu(4, a, b, width); // AND flags without writing a result
+    private void testValue(State st, long a, long b, int width) {
+        alu(st, 4, a, b, width); // AND flags without writing a result
     }
 
     private long mulhu(long a, long b) {
@@ -1709,7 +1733,7 @@ public final class X86Cpu extends AbstractCpu {
                 : BigInteger.valueOf(value & Long.MAX_VALUE).setBit(63);
     }
 
-    private long imulTwo(long a, long b, int width) {
+    private long imulTwo(State st, long a, long b, int width) {
         long result;
         boolean overflow;
         switch (width) {
@@ -1730,12 +1754,12 @@ public final class X86Cpu extends AbstractCpu {
             }
             default -> throw new CpuException("invalid IMUL operand size");
         }
-        cf = overflow;
-        of = overflow;
+        st.cf = overflow;
+        st.of = overflow;
         return result;
     }
 
-    private long shift(int op, int width, long value, int rawCount) {
+    private long shift(State st, int op, int width, long value, int rawCount) {
         int bits = width * 8;
         long mask = widthMask(width);
         int count = rawCount & (width == 8 ? 0x3F : 0x1F);
@@ -1747,18 +1771,18 @@ public final class X86Cpu extends AbstractCpu {
             case 0 -> { // ROL
                 int r = count % bits;
                 long result = r == 0 ? value : ((value << r) | (value >>> (bits - r))) & mask;
-                cf = (result & 1) != 0;
+                st.cf = (result & 1) != 0;
                 if (count == 1) {
-                    of = (((result >>> (bits - 1)) & 1) != 0) != cf;
+                    st.of = (((result >>> (bits - 1)) & 1) != 0) != st.cf;
                 }
                 return result;
             }
             case 1 -> { // ROR
                 int r = count % bits;
                 long result = r == 0 ? value : ((value >>> r) | (value << (bits - r))) & mask;
-                cf = ((result >>> (bits - 1)) & 1) != 0;
+                st.cf = ((result >>> (bits - 1)) & 1) != 0;
                 if (count == 1) {
-                    of = cf != (((result >>> (bits - 2)) & 1) != 0);
+                    st.of = st.cf != (((result >>> (bits - 2)) & 1) != 0);
                 }
                 return result;
             }
@@ -1766,11 +1790,11 @@ public final class X86Cpu extends AbstractCpu {
                 long result = value;
                 for (int i = count % (bits + 1); i > 0; i--) {
                     boolean top = ((result >>> (bits - 1)) & 1) != 0;
-                    result = ((result << 1) | (cf ? 1 : 0)) & mask;
-                    cf = top;
+                    result = ((result << 1) | (st.cf ? 1 : 0)) & mask;
+                    st.cf = top;
                 }
                 if (count == 1) {
-                    of = (((result >>> (bits - 1)) & 1) != 0) != cf;
+                    st.of = (((result >>> (bits - 1)) & 1) != 0) != st.cf;
                 }
                 return result;
             }
@@ -1778,53 +1802,53 @@ public final class X86Cpu extends AbstractCpu {
                 long result = value;
                 for (int i = count % (bits + 1); i > 0; i--) {
                     boolean low = (result & 1) != 0;
-                    result = (result >>> 1) | (cf ? 1L << (bits - 1) : 0);
-                    cf = low;
+                    result = (result >>> 1) | (st.cf ? 1L << (bits - 1) : 0);
+                    st.cf = low;
                 }
                 if (count == 1) {
-                    of = (((result >>> (bits - 1)) ^ (result >>> (bits - 2))) & 1) != 0;
+                    st.of = (((result >>> (bits - 1)) ^ (result >>> (bits - 2))) & 1) != 0;
                 }
                 return result;
             }
             case 4, 6 -> { // SHL / SAL
                 boolean last = count <= bits && (((value >>> (bits - count)) & 1) != 0);
                 long result = (value << count) & mask;
-                cf = last;
+                st.cf = last;
                 if (count == 1) {
-                    of = (((result >>> (bits - 1)) & 1) != 0) != cf;
+                    st.of = (((result >>> (bits - 1)) & 1) != 0) != st.cf;
                 }
-                af = false;
-                setSZP(result, bits);
+                st.af = false;
+                setSZP(st, result, bits);
                 return result;
             }
             case 5 -> { // SHR
                 boolean last = count <= bits && (((value >>> (count - 1)) & 1) != 0);
                 long result = (value >>> count) & mask;
-                cf = last;
+                st.cf = last;
                 if (count == 1) {
-                    of = ((value >>> (bits - 1)) & 1) != 0;
+                    st.of = ((value >>> (bits - 1)) & 1) != 0;
                 }
-                af = false;
-                setSZP(result, bits);
+                st.af = false;
+                setSZP(st, result, bits);
                 return result;
             }
             case 7 -> { // SAR
                 boolean last = count >= bits ? (((value >>> (bits - 1)) & 1) != 0)
                         : (((value >>> (count - 1)) & 1) != 0);
                 long result = (sx(value, bits) >> count) & mask;
-                cf = last;
+                st.cf = last;
                 if (count == 1) {
-                    of = false;
+                    st.of = false;
                 }
-                af = false;
-                setSZP(result, bits);
+                st.af = false;
+                setSZP(st, result, bits);
                 return result;
             }
             default -> throw new CpuException("unsupported x86 shift group " + op);
         }
     }
 
-    private long shiftDouble(boolean right, int width, long value, long fill, int rawCount) {
+    private long shiftDouble(State st, boolean right, int width, long value, long fill, int rawCount) {
         int bits = width * 8;
         int count = rawCount & (width == 8 ? 0x3F : 0x1F);
         if (count == 0) {
@@ -1837,40 +1861,40 @@ public final class X86Cpu extends AbstractCpu {
         long low = count == bits ? fill : right ? value >>> count : value << count;
         long high = count == bits ? 0 : right ? fill << (bits - count) : fill >>> (bits - count);
         long result = (low | high) & widthMask(width);
-        cf = ((right ? value >>> (count - 1) : value >>> (bits - count)) & 1) != 0;
-        of = (((value ^ result) >>> (bits - 1)) & 1) != 0;
-        setSZP(result, bits);
+        st.cf = ((right ? value >>> (count - 1) : value >>> (bits - count)) & 1) != 0;
+        st.of = (((value ^ result) >>> (bits - 1)) & 1) != 0;
+        setSZP(st, result, bits);
         return result;
     }
 
-    private void shiftModRM(int op, int width, ModRM m, int count, Decoder d) {
-        long value = readRM(m.rm, width, d);
-        long result = shift(op, width, value, count);
-        writeRM(m.rm, width, result, d);
+    private void shiftModRM(State st, int op, int width, ModRM m, int count, Decoder d) {
+        long value = readRM(st, m.rm, width, d);
+        long result = shift(st, op, width, value, count);
+        writeRM(st, m.rm, width, result, d);
     }
 
-    private void group3(int group, int width, ModRM m, Decoder d) {
+    private void group3(State st, int group, int width, ModRM m, Decoder d) {
         switch (group) {
             case 2 -> { // NOT
-                long value = readRM(m.rm, width, d);
-                writeRM(m.rm, width, ~value, d);
+                long value = readRM(st, m.rm, width, d);
+                writeRM(st, m.rm, width, ~value, d);
             }
             case 3 -> { // NEG
-                long value = readRM(m.rm, width, d);
-                long result = alu(5, 0, value, width);
-                writeRM(m.rm, width, result, d);
+                long value = readRM(st, m.rm, width, d);
+                long result = alu(st, 5, 0, value, width);
+                writeRM(st, m.rm, width, result, d);
             }
-            case 4 -> multiplyOne(width, readRM(m.rm, width, d), false);
-            case 5 -> multiplyOne(width, readRM(m.rm, width, d), true);
-            case 6, 7 -> divide(width, readRM(m.rm, width, d), group == 7);
+            case 4 -> multiplyOne(st, width, readRM(st, m.rm, width, d), false);
+            case 5 -> multiplyOne(st, width, readRM(st, m.rm, width, d), true);
+            case 6, 7 -> divide(st, width, readRM(st, m.rm, width, d), group == 7);
             default -> throw new CpuException("unsupported x86 group 3 operation " + group);
         }
     }
 
-    private void multiplyOne(int width, long operand, boolean signed) {
+    private void multiplyOne(State st, int width, long operand, boolean signed) {
         switch (width) {
             case 1 -> {
-                int al = (int) readReg(RAX, 1);
+                int al = (int) readReg(st, RAX, 1);
                 int b = (int) operand & 0xFF;
                 int product;
                 boolean overflow;
@@ -1881,12 +1905,12 @@ public final class X86Cpu extends AbstractCpu {
                     product = al * b;
                     overflow = (product & 0xFF00) != 0;
                 }
-                writeReg(RAX, 2, product & 0xFFFF);
-                cf = overflow;
-                of = overflow;
+                writeReg(st, RAX, 2, product & 0xFFFF);
+                st.cf = overflow;
+                st.of = overflow;
             }
             case 2 -> {
-                int a = (int) readReg(RAX, 2);
+                int a = (int) readReg(st, RAX, 2);
                 int b = (int) operand & 0xFFFF;
                 int product;
                 boolean overflow;
@@ -1897,13 +1921,13 @@ public final class X86Cpu extends AbstractCpu {
                     product = a * b;
                     overflow = (product >>> 16) != 0;
                 }
-                writeReg(RAX, 2, product & 0xFFFF);
-                writeReg(RDX, 2, (product >>> 16) & 0xFFFF);
-                cf = overflow;
-                of = overflow;
+                writeReg(st, RAX, 2, product & 0xFFFF);
+                writeReg(st, RDX, 2, (product >>> 16) & 0xFFFF);
+                st.cf = overflow;
+                st.of = overflow;
             }
             case 4 -> {
-                long a = readReg(RAX, 4);
+                long a = readReg(st, RAX, 4);
                 long b = operand & 0xFFFF_FFFFL;
                 long low;
                 long high;
@@ -1919,13 +1943,13 @@ public final class X86Cpu extends AbstractCpu {
                     high = product >>> 32;
                     overflow = high != 0;
                 }
-                writeReg(RAX, 4, low);
-                writeReg(RDX, 4, high);
-                cf = overflow;
-                of = overflow;
+                writeReg(st, RAX, 4, low);
+                writeReg(st, RDX, 4, high);
+                st.cf = overflow;
+                st.of = overflow;
             }
             case 8 -> {
-                long a = regs[RAX];
+                long a = st.regs[RAX];
                 long low;
                 long high;
                 boolean overflow;
@@ -1938,18 +1962,18 @@ public final class X86Cpu extends AbstractCpu {
                     high = mulhu(a, operand);
                     overflow = high != 0;
                 }
-                regs[RAX] = low;
-                regs[RDX] = high;
-                cf = overflow;
-                of = overflow;
+                st.regs[RAX] = low;
+                st.regs[RDX] = high;
+                st.cf = overflow;
+                st.of = overflow;
             }
             default -> throw new IllegalStateException();
         }
     }
 
-    private void divide(int width, long divisorValue, boolean signed) {
+    private void divide(State st, int width, long divisorValue, boolean signed) {
         if (width == 8) {
-            divide64(divisorValue, signed);
+            divide64(st, divisorValue, signed);
             return;
         }
         long divisor = divisorValue & widthMask(width);
@@ -1961,10 +1985,10 @@ public final class X86Cpu extends AbstractCpu {
                 int dividend;
                 int div;
                 if (signed) {
-                    dividend = (short) readReg(RAX, 2);
+                    dividend = (short) readReg(st, RAX, 2);
                     div = (byte) divisor;
                 } else {
-                    dividend = (int) readReg(RAX, 2);
+                    dividend = (int) readReg(st, RAX, 2);
                     div = (int) divisor;
                 }
                 int q = dividend / div;
@@ -1972,16 +1996,16 @@ public final class X86Cpu extends AbstractCpu {
                 if (signed ? (q < Byte.MIN_VALUE || q > Byte.MAX_VALUE) : (q & ~0xFF) != 0) {
                     throw new CpuException("x86 division overflow");
                 }
-                writeReg(RAX, 2, (q & 0xFF) | ((r & 0xFF) << 8));
+                writeReg(st, RAX, 2, (q & 0xFF) | ((r & 0xFF) << 8));
             }
             case 2 -> {
                 long dividend;
                 long div;
                 if (signed) {
-                    dividend = (int) (((short) readReg(RDX, 2) << 16) | readReg(RAX, 2));
+                    dividend = (int) (((short) readReg(st, RDX, 2) << 16) | readReg(st, RAX, 2));
                     div = (short) divisor;
                 } else {
-                    dividend = (readReg(RDX, 2) << 16) | readReg(RAX, 2);
+                    dividend = (readReg(st, RDX, 2) << 16) | readReg(st, RAX, 2);
                     div = divisor;
                 }
                 long q = dividend / div;
@@ -1990,17 +2014,17 @@ public final class X86Cpu extends AbstractCpu {
                         : (q & ~0xFFFFL) != 0) {
                     throw new CpuException("x86 division overflow");
                 }
-                writeReg(RAX, 2, q & 0xFFFF);
-                writeReg(RDX, 2, r & 0xFFFF);
+                writeReg(st, RAX, 2, q & 0xFFFF);
+                writeReg(st, RDX, 2, r & 0xFFFF);
             }
             case 4 -> {
                 long dividend;
                 long div;
                 if (signed) {
-                    dividend = ((long) (int) readReg(RDX, 4) << 32) | readReg(RAX, 4);
+                    dividend = ((long) (int) readReg(st, RDX, 4) << 32) | readReg(st, RAX, 4);
                     div = (int) divisor;
                 } else {
-                    dividend = (readReg(RDX, 4) << 32) | readReg(RAX, 4);
+                    dividend = (readReg(st, RDX, 4) << 32) | readReg(st, RAX, 4);
                     div = divisor;
                 }
                 long q;
@@ -2018,34 +2042,34 @@ public final class X86Cpu extends AbstractCpu {
                         throw new CpuException("x86 division overflow");
                     }
                 }
-                writeReg(RAX, 4, q);
-                writeReg(RDX, 4, r);
+                writeReg(st, RAX, 4, q);
+                writeReg(st, RDX, 4, r);
             }
             default -> throw new IllegalStateException();
         }
     }
 
-    private void divide64(long divisor, boolean signed) {
+    private void divide64(State st, long divisor, boolean signed) {
         if (divisor == 0) {
             throw new CpuException("x86 division by zero");
         }
-        long low = regs[RAX];
+        long low = st.regs[RAX];
         // Compilers extend RAX into RDX, so a 64-bit division is almost always enough.
-        if (signed ? regs[RDX] == low >> 63 && !(low == Long.MIN_VALUE && divisor == -1)
-                : regs[RDX] == 0) {
-            regs[RAX] = signed ? low / divisor : Long.divideUnsigned(low, divisor);
-            regs[RDX] = signed ? low % divisor : Long.remainderUnsigned(low, divisor);
+        if (signed ? st.regs[RDX] == low >> 63 && !(low == Long.MIN_VALUE && divisor == -1)
+                : st.regs[RDX] == 0) {
+            st.regs[RAX] = signed ? low / divisor : Long.divideUnsigned(low, divisor);
+            st.regs[RDX] = signed ? low % divisor : Long.remainderUnsigned(low, divisor);
             return;
         }
-        divide128(divisor, signed);
+        divide128(st, divisor, signed);
     }
 
     @TruffleBoundary
-    private void divide128(long divisor, boolean signed) {
+    private void divide128(State st, long divisor, boolean signed) {
         BigInteger q;
         BigInteger r;
         if (signed) {
-            BigInteger dividend = BigInteger.valueOf(regs[RDX]).shiftLeft(64).add(u64(regs[RAX]));
+            BigInteger dividend = BigInteger.valueOf(st.regs[RDX]).shiftLeft(64).add(u64(st.regs[RAX]));
             BigInteger div = BigInteger.valueOf(divisor);
             q = dividend.divide(div);
             r = dividend.remainder(div);
@@ -2054,7 +2078,7 @@ public final class X86Cpu extends AbstractCpu {
                 throw new CpuException("x86 division overflow");
             }
         } else {
-            BigInteger dividend = u64(regs[RDX]).shiftLeft(64).or(u64(regs[RAX]));
+            BigInteger dividend = u64(st.regs[RDX]).shiftLeft(64).or(u64(st.regs[RAX]));
             BigInteger div = u64(divisor);
             q = dividend.divide(div);
             r = dividend.remainder(div);
@@ -2062,8 +2086,8 @@ public final class X86Cpu extends AbstractCpu {
                 throw new CpuException("x86 division overflow");
             }
         }
-        regs[RAX] = q.longValue();
-        regs[RDX] = r.longValue();
+        st.regs[RAX] = q.longValue();
+        st.regs[RDX] = r.longValue();
     }
 
     private boolean isBlockTerminator(int kind) {
@@ -2115,8 +2139,25 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     @Override
-    public void executeInRegion(RegionInstruction instruction) {
-        executeDecoded((Decoded) instruction);
+    public CpuState enterRegion() {
+        State copy = new State(state.regs);
+        copy.copyFrom(state);
+        return copy;
+    }
+
+    @Override
+    public void leaveRegion(CpuState copy) {
+        state.copyFrom((State) copy);
+    }
+
+    @Override
+    public long pc() {
+        return state.pc;
+    }
+
+    @Override
+    public void executeInRegion(CpuState st, RegionInstruction instruction) {
+        executeDecoded((State) st, (Decoded) instruction);
     }
 
     private Block buildBlock(long at, long codeVersion) {
@@ -2166,7 +2207,7 @@ public final class X86Cpu extends AbstractCpu {
             if (maxSteps > 0 && steps >= maxSteps) {
                 return -1;
             }
-            long at = mode32 ? pc & MASK32 : pc;
+            long at = mode32 ? state.pc & MASK32 : state.pc;
             if (regions != null && at <= lastAt) { // a backward jump may close a loop
                 lastAt = Long.MIN_VALUE;
                 long executed = regions.run(maxSteps > 0 ? maxSteps - steps : Long.MAX_VALUE);
@@ -2185,7 +2226,7 @@ public final class X86Cpu extends AbstractCpu {
             if (b == null) {
                 long codeVersion = memory.codeVersion(at);
                 if (codeVersion < 0) {
-                    stepGeneric(at);
+                    stepGeneric(state, at);
                     steps++;
                     lastBlock = null;
                     continue;
@@ -2198,7 +2239,7 @@ public final class X86Cpu extends AbstractCpu {
                     blockCache[slot] = b;
                 }
                 if (b.fallback) {
-                    stepGeneric(at);
+                    stepGeneric(state, at);
                     steps++;
                     lastBlock = null;
                     continue;
@@ -2216,12 +2257,12 @@ public final class X86Cpu extends AbstractCpu {
             for (; i < limit; i++) {
                 Decoded e = instructions[i];
                 if (e.kind == K_JCC_REL) {
-                    pc = jcc(e.aluOp) ? e.imm : e.nextPc;
+                    state.pc = jcc(state, e.aluOp) ? e.imm : e.nextPc;
                 } else {
-                    executeDecoded(e);
+                    executeDecoded(state, e);
                 }
                 boolean stop = e.writesMemory && memory.codeGeneration() != generation;
-                if (e.kind == K_JCC_REL && pc != e.nextPc) {
+                if (e.kind == K_JCC_REL && state.pc != e.nextPc) {
                     stop = true;
                 }
                 if (stop) {
@@ -2239,16 +2280,16 @@ public final class X86Cpu extends AbstractCpu {
     @Override
     @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
-        long at = mode32 ? pc & MASK32 : pc;
+        long at = mode32 ? state.pc & MASK32 : state.pc;
         long codeVersion = memory.codeVersion(at);
         if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
             int slot = (int) (at >>> 1) & (DECODE_CACHE_SIZE - 1);
             Decoded e = decodeCache[slot];
             if (e != null && e.siteAddress == at && e.version == codeVersion) {
                 if (e.kind == K_FALLBACK) {
-                    stepGeneric(at);
+                    stepGeneric(state, at);
                 } else {
-                    executeDecoded(e);
+                    executeDecoded(state, e);
                 }
                 return;
             }
@@ -2260,19 +2301,19 @@ public final class X86Cpu extends AbstractCpu {
             e.siteAddress = at;
             e.version = codeVersion;
             if (e.kind == K_FALLBACK) {
-                stepGeneric(at);
+                stepGeneric(state, at);
             } else {
-                executeDecoded(e);
+                executeDecoded(state, e);
             }
             return;
         }
-        stepGeneric(at);
+        stepGeneric(state, at);
     }
 
-    private void stepGeneric(long at) {
+    private void stepGeneric(State st, long at) {
         addr32 = mode32;
         rex = 0;
-        rexPresent = false;
+        st.rexPresent = false;
         long codeVersion = memory.codeVersion(at);
         int cacheSlot = (int) (at >>> 4) & (instructionCachePc.length - 1);
         byte[] cachedBytes = null;
@@ -2298,7 +2339,7 @@ public final class X86Cpu extends AbstractCpu {
                 d.u8();
                 opsize16 = true;
                 rex = 0;
-                rexPresent = false;
+                st.rexPresent = false;
             } else if (b == 0x67) {
                 if (mode32) {
                     throw new CpuException("x86-32 16-bit addressing is not supported");
@@ -2306,7 +2347,7 @@ public final class X86Cpu extends AbstractCpu {
                 d.u8();
                 addr32 = true;
                 rex = 0;
-                rexPresent = false;
+                st.rexPresent = false;
             } else if (b == 0x64 || b == 0x65) {
                 throw new CpuException(String.format(
                         "%s FS/GS segment bases (TLS) are not supported at 0x%x", arch().displayName(), at));
@@ -2315,11 +2356,11 @@ public final class X86Cpu extends AbstractCpu {
                 d.u8();
                 if (b >= 0xF2) repeat = b;
                 rex = 0;
-                rexPresent = false;
+                st.rexPresent = false;
             } else if (!mode32 && b >= 0x40 && b <= 0x4F) {
                 d.u8();
                 rex = b;
-                rexPresent = true;
+                st.rexPresent = true;
             } else {
                 break;
             }
@@ -2330,9 +2371,9 @@ public final class X86Cpu extends AbstractCpu {
         // In 32-bit mode, 0x40..0x4F are the one-byte INC/DEC register opcodes.
         if (mode32 && op >= 0x40 && op <= 0x4F) {
             int reg = op & 7;
-            long result = incDec(readReg(reg, opsize), opsize, op >= 0x48);
-            writeReg(reg, opsize, result);
-            pc = d.pos;
+            long result = incDec(st, readReg(st, reg, opsize), opsize, op >= 0x48);
+            writeReg(st, reg, opsize, result);
+            st.pc = d.pos;
             return;
         }
 
@@ -2342,81 +2383,81 @@ public final class X86Cpu extends AbstractCpu {
             int low = op & 7;
             if (low <= 1) { // ALU r/m, r
                 int width = low == 0 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                long result = alu(aluOp, readRM(m.rm, width, d), readReg(m.reg, width), width);
+                ModRM m = decodeModRM(st, d, rex);
+                long result = alu(st, aluOp, readRM(st, m.rm, width, d), readReg(st, m.reg, width), width);
                 if (aluOp != 7) {
-                    writeRM(m.rm, width, result, d);
+                    writeRM(st, m.rm, width, result, d);
                 }
             } else if (low <= 3) { // ALU r, r/m
                 int width = low == 2 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                long result = alu(aluOp, readReg(m.reg, width), readRM(m.rm, width, d), width);
+                ModRM m = decodeModRM(st, d, rex);
+                long result = alu(st, aluOp, readReg(st, m.reg, width), readRM(st, m.rm, width, d), width);
                 if (aluOp != 7) {
-                    writeReg(m.reg, width, result);
+                    writeReg(st, m.reg, width, result);
                 }
             } else if (low == 4) { // ALU AL, imm8
-                long result = alu(aluOp, readReg(RAX, 1), d.u8(), 1);
+                long result = alu(st, aluOp, readReg(st, RAX, 1), d.u8(), 1);
                 if (aluOp != 7) {
-                    writeReg(RAX, 1, result);
+                    writeReg(st, RAX, 1, result);
                 }
             } else { // ALU rAX, imm
-                long result = alu(aluOp, readReg(RAX, opsize), readImm(opsize, d), opsize);
+                long result = alu(st, aluOp, readReg(st, RAX, opsize), readImm(opsize, d), opsize);
                 if (aluOp != 7) {
-                    writeReg(RAX, opsize, result);
+                    writeReg(st, RAX, opsize, result);
                 }
             }
-            pc = d.pos;
+            st.pc = d.pos;
             return;
         }
 
         if (op == 0x0F) {
-            execute0F(d, rex, opsize16);
+            execute0F(st, d, rex, opsize16);
             return;
         }
 
         // PUSH / POP general registers.
         if (op >= 0x50 && op <= 0x57) {
             int sw = stackWord();
-            push(readReg((op & 7) | ((rex & 1) != 0 ? 8 : 0), sw));
-            pc = d.pos;
+            push(st, readReg(st, (op & 7) | ((rex & 1) != 0 ? 8 : 0), sw));
+            st.pc = d.pos;
             return;
         }
         if (op >= 0x58 && op <= 0x5F) {
             int sw = stackWord();
-            writeReg((op & 7) | ((rex & 1) != 0 ? 8 : 0), sw, pop());
-            pc = d.pos;
+            writeReg(st, (op & 7) | ((rex & 1) != 0 ? 8 : 0), sw, pop(st));
+            st.pc = d.pos;
             return;
         }
         // Jcc rel8.
         if (op >= 0x70 && op <= 0x7F) {
             long rel = (byte) d.u8();
-            pc = jcc(op & 0xF) ? d.pos + rel : d.pos;
+            st.pc = jcc(st, op & 0xF) ? d.pos + rel : d.pos;
             return;
         }
         // MOV r8, imm8.
         if (op >= 0xB0 && op <= 0xB7) {
-            writeReg((op & 7) | ((rex & 1) != 0 ? 8 : 0), 1, d.u8());
-            pc = d.pos;
+            writeReg(st, (op & 7) | ((rex & 1) != 0 ? 8 : 0), 1, d.u8());
+            st.pc = d.pos;
             return;
         }
         // MOV r, imm.
         if (op >= 0xB8 && op <= 0xBF) {
             int reg = (op & 7) | ((rex & 1) != 0 ? 8 : 0);
             long imm = (rex & 8) != 0 ? d.u64() : opsize16 ? d.u16() : d.u32();
-            writeReg(reg, opsize, imm);
-            pc = d.pos;
+            writeReg(st, reg, opsize, imm);
+            st.pc = d.pos;
             return;
         }
         // XCHG rAX, r (90 is NOP unless REX.B selects r8).
         if (op >= 0x90 && op <= 0x97) {
             int reg = (op & 7) | ((rex & 1) != 0 ? 8 : 0);
             if (!(op == 0x90 && (rex & 1) == 0)) {
-                long a = readReg(RAX, opsize);
-                long b = readReg(reg, opsize);
-                writeReg(RAX, opsize, b);
-                writeReg(reg, opsize, a);
+                long a = readReg(st, RAX, opsize);
+                long b = readReg(st, reg, opsize);
+                writeReg(st, RAX, opsize, b);
+                writeReg(st, reg, opsize, a);
             }
-            pc = d.pos;
+            st.pc = d.pos;
             return;
         }
 
@@ -2425,33 +2466,33 @@ public final class X86Cpu extends AbstractCpu {
                 if (mode32) {
                     throw unsupported(op, at);
                 }
-                ModRM m = decodeModRM(d, rex);
-                long value = readRM(m.rm, 4, d);
+                ModRM m = decodeModRM(st, d, rex);
+                long value = readRM(st, m.rm, 4, d);
                 if ((rex & 8) != 0) {
-                    writeReg(m.reg, 8, (int) value);
+                    writeReg(st, m.reg, 8, (int) value);
                 } else {
-                    writeReg(m.reg, 4, value);
+                    writeReg(st, m.reg, 4, value);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0x68 -> { // PUSH imm32
-                push((int) d.u32());
-                pc = d.pos;
+                push(st, (int) d.u32());
+                st.pc = d.pos;
             }
             case 0x6A -> { // PUSH imm8
-                push((byte) d.u8());
-                pc = d.pos;
+                push(st, (byte) d.u8());
+                st.pc = d.pos;
             }
             case 0x69, 0x6B -> { // IMUL r, r/m, imm
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 long imm = op == 0x6B ? (byte) d.u8() : readImm(opsize, d);
-                long result = imulTwo(readRM(m.rm, opsize, d), imm, opsize);
-                writeReg(m.reg, opsize, result);
-                pc = d.pos;
+                long result = imulTwo(st, readRM(st, m.rm, opsize, d), imm, opsize);
+                writeReg(st, m.reg, opsize, result);
+                st.pc = d.pos;
             }
             case 0x80, 0x81, 0x83 -> { // Group 1: ALU r/m, imm
                 int width = op == 0x80 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 long imm;
                 if (op == 0x83) {
                     imm = (byte) d.u8();
@@ -2461,244 +2502,244 @@ public final class X86Cpu extends AbstractCpu {
                     imm = readImm(width, d);
                 }
                 int aluOp = m.reg & 7;
-                long result = alu(aluOp, readRM(m.rm, width, d), imm, width);
+                long result = alu(st, aluOp, readRM(st, m.rm, width, d), imm, width);
                 if (aluOp != 7) {
-                    writeRM(m.rm, width, result, d);
+                    writeRM(st, m.rm, width, result, d);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0x84, 0x85 -> { // TEST r/m, r
                 int width = op == 0x84 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                testValue(readRM(m.rm, width, d), readReg(m.reg, width), width);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rex);
+                testValue(st, readRM(st, m.rm, width, d), readReg(st, m.reg, width), width);
+                st.pc = d.pos;
             }
             case 0x86, 0x87 -> { // XCHG r/m, r
                 int width = op == 0x86 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                long a = readRM(m.rm, width, d);
-                long b = readReg(m.reg, width);
-                writeRM(m.rm, width, b, d);
-                writeReg(m.reg, width, a);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rex);
+                long a = readRM(st, m.rm, width, d);
+                long b = readReg(st, m.reg, width);
+                writeRM(st, m.rm, width, b, d);
+                writeReg(st, m.reg, width, a);
+                st.pc = d.pos;
             }
             case 0x88, 0x89 -> { // MOV r/m, r
                 int width = op == 0x88 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                writeRM(m.rm, width, readReg(m.reg, width), d);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rex);
+                writeRM(st, m.rm, width, readReg(st, m.reg, width), d);
+                st.pc = d.pos;
             }
             case 0x8A, 0x8B -> { // MOV r, r/m
                 int width = op == 0x8A ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                writeReg(m.reg, width, readRM(m.rm, width, d));
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rex);
+                writeReg(st, m.reg, width, readRM(st, m.rm, width, d));
+                st.pc = d.pos;
             }
             case 0x8D -> { // LEA r, m
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 if (m.rm.isReg) {
                     throw illegal(op, at);
                 }
-                writeReg(m.reg, opsize, resolveAddress(m.rm, d));
-                pc = d.pos;
+                writeReg(st, m.reg, opsize, resolveAddress(m.rm, d));
+                st.pc = d.pos;
             }
             case 0x8F -> { // POP r/m
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 if ((m.reg & 7) != 0) {
                     throw unsupported(op, at);
                 }
-                long value = pop();
-                writeRM(m.rm, stackWord(), value, d);
-                pc = d.pos;
+                long value = pop(st);
+                writeRM(st, m.rm, stackWord(), value, d);
+                st.pc = d.pos;
             }
             case 0x98 -> { // CBW / CWDE / CDQE
                 if ((rex & 8) != 0) {
-                    regs[RAX] = (int) regs[RAX];
+                    st.regs[RAX] = (int) st.regs[RAX];
                 } else if (opsize16) {
-                    writeReg(RAX, 2, (byte) regs[RAX]);
+                    writeReg(st, RAX, 2, (byte) st.regs[RAX]);
                 } else {
-                    writeReg(RAX, 4, (short) regs[RAX]);
+                    writeReg(st, RAX, 4, (short) st.regs[RAX]);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0x99 -> { // CWD / CDQ / CQO
                 if ((rex & 8) != 0) {
-                    regs[RDX] = regs[RAX] >> 63;
+                    st.regs[RDX] = st.regs[RAX] >> 63;
                 } else if (opsize16) {
-                    writeReg(RDX, 2, ((short) regs[RAX]) >> 15);
+                    writeReg(st, RDX, 2, ((short) st.regs[RAX]) >> 15);
                 } else {
-                    writeReg(RDX, 4, ((int) regs[RAX]) >> 31);
+                    writeReg(st, RDX, 4, ((int) st.regs[RAX]) >> 31);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0x9C -> { // PUSHFQ
-                push(flagsWord());
-                pc = d.pos;
+                push(st, flagsWord(st));
+                st.pc = d.pos;
             }
             case 0x9D -> { // POPFQ
-                setFlagsFromWord(pop());
-                pc = d.pos;
+                setFlagsFromWord(st, pop(st));
+                st.pc = d.pos;
             }
             case 0xA0, 0xA1 -> { // MOV AL/rAX, moffs
                 int width = op == 0xA0 ? 1 : opsize;
                 long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
-                writeReg(RAX, width, readMemory(address, width));
-                pc = d.pos;
+                writeReg(st, RAX, width, readMemory(address, width));
+                st.pc = d.pos;
             }
             case 0xA2, 0xA3 -> { // MOV moffs, AL/rAX
                 int width = op == 0xA2 ? 1 : opsize;
                 long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
-                writeMemory(address, width, readReg(RAX, width));
-                pc = d.pos;
+                writeMemory(address, width, readReg(st, RAX, width));
+                st.pc = d.pos;
             }
             case 0xA8 -> { // TEST AL, imm8
-                testValue(readReg(RAX, 1), d.u8(), 1);
-                pc = d.pos;
+                testValue(st, readReg(st, RAX, 1), d.u8(), 1);
+                st.pc = d.pos;
             }
             case 0xA9 -> { // TEST rAX, imm
                 long imm = readImm(opsize, d);
-                testValue(readReg(RAX, opsize), imm, opsize);
-                pc = d.pos;
+                testValue(st, readReg(st, RAX, opsize), imm, opsize);
+                st.pc = d.pos;
             }
             case 0xC0, 0xC1 -> { // Shift group 2, imm8
                 int width = op == 0xC0 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 int count = d.u8();
-                shiftModRM(m.reg & 7, width, m, count, d);
-                pc = d.pos;
+                shiftModRM(st, m.reg & 7, width, m, count, d);
+                st.pc = d.pos;
             }
             case 0xC2 -> { // RET imm16
-                long target = pop();
-                regs[RSP] = (regs[RSP] + d.u16()) & (mode32 ? MASK32 : -1L);
-                pc = target;
+                long target = pop(st);
+                st.regs[RSP] = (st.regs[RSP] + d.u16()) & (mode32 ? MASK32 : -1L);
+                st.pc = target;
             }
             case 0xC3 -> { // RET
-                pc = pop();
+                st.pc = pop(st);
             }
             case 0xC6 -> { // MOV r/m8, imm8
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 int imm = d.u8();
                 if ((m.reg & 7) != 0) {
                     throw unsupported(op, at);
                 }
-                writeRM(m.rm, 1, imm, d);
-                pc = d.pos;
+                writeRM(st, m.rm, 1, imm, d);
+                st.pc = d.pos;
             }
             case 0xC7 -> { // MOV r/m, imm
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 long imm = readImm(opsize, d);
                 if ((m.reg & 7) != 0) {
                     throw unsupported(op, at);
                 }
-                writeRM(m.rm, opsize, imm, d);
-                pc = d.pos;
+                writeRM(st, m.rm, opsize, imm, d);
+                st.pc = d.pos;
             }
             case 0xC9 -> { // LEAVE
-                regs[RSP] = mode32 ? regs[RBP] & MASK32 : regs[RBP];
-                writeReg(RBP, stackWord(), pop());
-                pc = d.pos;
+                st.regs[RSP] = mode32 ? st.regs[RBP] & MASK32 : st.regs[RBP];
+                writeReg(st, RBP, stackWord(), pop(st));
+                st.pc = d.pos;
             }
             case 0xD0, 0xD1, 0xD2, 0xD3 -> { // Shift group 2, 1 or CL
                 int width = (op & 1) == 0 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
-                int count = (op & 2) == 0 ? 1 : (int) (regs[RCX] & 0xFF);
-                shiftModRM(m.reg & 7, width, m, count, d);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rex);
+                int count = (op & 2) == 0 ? 1 : (int) (st.regs[RCX] & 0xFF);
+                shiftModRM(st, m.reg & 7, width, m, count, d);
+                st.pc = d.pos;
             }
             case 0xE0, 0xE1, 0xE2, 0xE3 -> { // LOOPNE / LOOPE / LOOP / JRCXZ
                 long rel = (byte) d.u8();
                 boolean take;
                 if (op == 0xE3) {
-                    take = readReg(RCX, mode32 ? 4 : 8) == 0;
+                    take = readReg(st, RCX, mode32 ? 4 : 8) == 0;
                 } else {
-                    long count = readReg(RCX, mode32 ? 4 : 8) - 1;
-                    writeReg(RCX, mode32 ? 4 : 8, count);
+                    long count = readReg(st, RCX, mode32 ? 4 : 8) - 1;
+                    writeReg(st, RCX, mode32 ? 4 : 8, count);
                     boolean notZero = count != 0;
                     take = switch (op) {
-                        case 0xE0 -> notZero && !zf;
-                        case 0xE1 -> notZero && zf;
+                        case 0xE0 -> notZero && !st.zf;
+                        case 0xE1 -> notZero && st.zf;
                         default -> notZero;
                     };
                 }
-                pc = take ? d.pos + rel : d.pos;
+                st.pc = take ? d.pos + rel : d.pos;
             }
             case 0xE8 -> { // CALL rel32
                 long rel = (int) d.u32();
                 long target = d.pos + rel;
-                push(d.pos);
-                pc = mode32 ? target & MASK32 : target;
+                push(st, d.pos);
+                st.pc = mode32 ? target & MASK32 : target;
             }
             case 0xE9 -> { // JMP rel32
                 long rel = (int) d.u32();
-                pc = mode32 ? (d.pos + rel) & MASK32 : d.pos + rel;
+                st.pc = mode32 ? (d.pos + rel) & MASK32 : d.pos + rel;
             }
             case 0xCD -> { // INT imm8 (32-bit Linux system calls)
                 int vector = d.u8();
                 if (!mode32 || vector != 0x80) {
                     throw unsupported(op, at);
                 }
-                long result = syscalls.dispatch(Arch.X86_32, regs[RAX] & MASK32,
-                        regs[3], regs[RCX], regs[RDX], regs[RSI], regs[RDI], regs[RBP]);
-                writeReg(RAX, 4, result);
-                pc = d.pos;
+                long result = syscalls.dispatch(Arch.X86_32, st.regs[RAX] & MASK32,
+                        st.regs[3], st.regs[RCX], st.regs[RDX], st.regs[RSI], st.regs[RDI], st.regs[RBP]);
+                writeReg(st, RAX, 4, result);
+                st.pc = d.pos;
             }
             case 0xEB -> { // JMP rel8
                 long rel = (byte) d.u8();
-                pc = d.pos + rel;
+                st.pc = d.pos + rel;
             }
             case 0xF6, 0xF7 -> { // Group 3
                 int width = op == 0xF6 ? 1 : opsize;
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 int group = m.reg & 7;
                 if (group == 0 || group == 1) {
                     long imm = readImm(width, d);
-                    testValue(readRM(m.rm, width, d), imm, width);
+                    testValue(st, readRM(st, m.rm, width, d), imm, width);
                 } else {
-                    group3(group, width, m, d);
+                    group3(st, group, width, m, d);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0xA4, 0xA5, 0xA6, 0xA7, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF -> // string instructions
-                    stringInstruction(op, (op & 1) == 0 ? 1 : opsize, repeat, addr32 || mode32, at, d.pos);
+                    stringInstruction(st, op, (op & 1) == 0 ? 1 : opsize, repeat, addr32 || mode32, at, d.pos);
             case 0xFC, 0xFD -> { // CLD / STD
-                df = op == 0xFD;
-                pc = d.pos;
+                st.df = op == 0xFD;
+                st.pc = d.pos;
             }
             case 0xF5, 0xF8, 0xF9 -> { // CMC / CLC / STC
-                setCarryFlag(op);
-                pc = d.pos;
+                setCarryFlag(st, op);
+                st.pc = d.pos;
             }
             case 0xFE -> { // Group 4: INC/DEC r/m8
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 int group = m.reg & 7;
                 if (group > 1) {
                     throw unsupported(op, at);
                 }
-                long value = readRM(m.rm, 1, d);
-                writeRM(m.rm, 1, incDec(value, 1, group == 1), d);
-                pc = d.pos;
+                long value = readRM(st, m.rm, 1, d);
+                writeRM(st, m.rm, 1, incDec(st, value, 1, group == 1), d);
+                st.pc = d.pos;
             }
             case 0xFF -> { // Group 5
-                ModRM m = decodeModRM(d, rex);
+                ModRM m = decodeModRM(st, d, rex);
                 int group = m.reg & 7;
                 switch (group) {
                     case 0, 1 -> {
-                        long value = readRM(m.rm, opsize, d);
-                        writeRM(m.rm, opsize, incDec(value, opsize, group == 1), d);
-                        pc = d.pos;
+                        long value = readRM(st, m.rm, opsize, d);
+                        writeRM(st, m.rm, opsize, incDec(st, value, opsize, group == 1), d);
+                        st.pc = d.pos;
                     }
                     case 2 -> { // CALL r/m
-                        long target = readRM(m.rm, stackWord(), d);
-                        push(d.pos);
-                        pc = target;
+                        long target = readRM(st, m.rm, stackWord(), d);
+                        push(st, d.pos);
+                        st.pc = target;
                     }
                     case 4 -> { // JMP r/m
-                        pc = readRM(m.rm, stackWord(), d);
+                        st.pc = readRM(st, m.rm, stackWord(), d);
                     }
                     case 6 -> { // PUSH r/m
-                        long value = readRM(m.rm, stackWord(), d);
-                        push(value);
-                        pc = d.pos;
+                        long value = readRM(st, m.rm, stackWord(), d);
+                        push(st, value);
+                        st.pc = d.pos;
                     }
                     default -> throw unsupported(op, at);
                 }
@@ -2707,7 +2748,7 @@ public final class X86Cpu extends AbstractCpu {
         }
     }
 
-    private void execute0F(Decoder d, int rexBits, boolean opsize16) {
+    private void execute0F(State st, Decoder d, int rexBits, boolean opsize16) {
         long at = d.pos - 1; // start of the 0F opcode
         int op2 = d.u8();
         int width = (rexBits & 8) != 0 ? 8 : opsize16 ? 2 : 4;
@@ -2716,133 +2757,133 @@ public final class X86Cpu extends AbstractCpu {
             throw unsupported(0x0F05L, at);
         }
         if (op2 == 0x05) { // SYSCALL
-            syscall64(d.pos);
+            syscall64(st, d.pos);
             return;
         }
         if (op2 == 0x1F) { // multi-byte NOP
-            decodeModRM(d, rexBits);
-            pc = d.pos;
+            decodeModRM(st, d, rexBits);
+            st.pc = d.pos;
             return;
         }
         if (op2 == 0x1E) { // ENDBR64 / ENDBR32
             int m = d.u8();
             if (m == 0xFA || m == 0xFB) {
-                pc = d.pos;
+                st.pc = d.pos;
                 return;
             }
             throw unsupported(0x0F00L | op2, at);
         }
         if (op2 >= 0x80 && op2 <= 0x8F) { // Jcc rel32
             long rel = (int) d.u32();
-            pc = jcc(op2 & 0xF) ? d.pos + rel : d.pos;
+            st.pc = jcc(st, op2 & 0xF) ? d.pos + rel : d.pos;
             return;
         }
         if (op2 >= 0x90 && op2 <= 0x9F) { // SETcc r/m8
-            ModRM m = decodeModRM(d, rexBits);
-            writeRM(m.rm, 1, jcc(op2 & 0xF) ? 1 : 0, d);
-            pc = d.pos;
+            ModRM m = decodeModRM(st, d, rexBits);
+            writeRM(st, m.rm, 1, jcc(st, op2 & 0xF) ? 1 : 0, d);
+            st.pc = d.pos;
             return;
         }
         if (op2 >= 0x40 && op2 <= 0x4F) { // CMOVcc r, r/m
-            ModRM m = decodeModRM(d, rexBits);
-            long value = readRM(m.rm, width, d);
-            writeReg(m.reg, width, jcc(op2 & 0xF) ? value : readReg(m.reg, width));
-            pc = d.pos;
+            ModRM m = decodeModRM(st, d, rexBits);
+            long value = readRM(st, m.rm, width, d);
+            writeReg(st, m.reg, width, jcc(st, op2 & 0xF) ? value : readReg(st, m.reg, width));
+            st.pc = d.pos;
             return;
         }
         if (op2 >= 0xC8 && op2 <= 0xCF) { // BSWAP r32/r64
             int reg = (op2 & 7) | ((rexBits & 1) != 0 ? 8 : 0);
             int bswapWidth = mode32 ? 4 : (rexBits & 8) != 0 ? 8 : 4;
-            long value = readReg(reg, bswapWidth);
+            long value = readReg(st, reg, bswapWidth);
             long result = 0;
             for (int i = 0; i < bswapWidth; i++) {
                 result |= ((value >>> (8 * i)) & 0xFF) << (8 * (bswapWidth - 1 - i));
             }
-            writeReg(reg, bswapWidth, result);
-            pc = d.pos;
+            writeReg(st, reg, bswapWidth, result);
+            st.pc = d.pos;
             return;
         }
 
         switch (op2) {
             case 0xAF -> { // IMUL r, r/m
-                ModRM m = decodeModRM(d, rexBits);
-                long result = imulTwo(readReg(m.reg, width), readRM(m.rm, width, d), width);
-                writeReg(m.reg, width, result);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rexBits);
+                long result = imulTwo(st, readReg(st, m.reg, width), readRM(st, m.rm, width, d), width);
+                writeReg(st, m.reg, width, result);
+                st.pc = d.pos;
             }
             case 0xB6, 0xB7, 0xBE, 0xBF -> { // MOVZX / MOVSX
                 int sourceWidth = (op2 == 0xB6 || op2 == 0xBE) ? 1 : 2;
-                ModRM m = decodeModRM(d, rexBits);
-                long value = readRM(m.rm, sourceWidth, d);
+                ModRM m = decodeModRM(st, d, rexBits);
+                long value = readRM(st, m.rm, sourceWidth, d);
                 if (op2 == 0xBE) {
                     value = (byte) value;
                 } else if (op2 == 0xBF) {
                     value = (short) value;
                 }
-                writeReg(m.reg, width, value);
-                pc = d.pos;
+                writeReg(st, m.reg, width, value);
+                st.pc = d.pos;
             }
             case 0xBC, 0xBD -> { // BSF / BSR
-                ModRM m = decodeModRM(d, rexBits);
-                long value = readRM(m.rm, width, d);
+                ModRM m = decodeModRM(st, d, rexBits);
+                long value = readRM(st, m.rm, width, d);
                 if (value == 0) {
-                    zf = true;
+                    st.zf = true;
                 } else {
-                    zf = false;
+                    st.zf = false;
                     int index = op2 == 0xBC ? Long.numberOfTrailingZeros(value)
                             : 63 - Long.numberOfLeadingZeros(value);
-                    writeReg(m.reg, width, index);
+                    writeReg(st, m.reg, width, index);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0xA4, 0xA5, 0xAC, 0xAD -> { // SHLD / SHRD r/m, r, imm8 or CL
-                ModRM m = decodeModRM(d, rexBits);
-                int count = (op2 & 1) == 0 ? d.u8() : (int) regs[RCX];
-                writeRM(m.rm, width, shiftDouble(op2 >= 0xAC, width, readRM(m.rm, width, d),
-                        readReg(m.reg, width), count), d);
-                pc = d.pos;
+                ModRM m = decodeModRM(st, d, rexBits);
+                int count = (op2 & 1) == 0 ? d.u8() : (int) st.regs[RCX];
+                writeRM(st, m.rm, width, shiftDouble(st, op2 >= 0xAC, width, readRM(st, m.rm, width, d),
+                        readReg(st, m.reg, width), count), d);
+                st.pc = d.pos;
             }
             case 0xA3, 0xAB, 0xB3, 0xBB -> { // BT / BTS / BTR / BTC r/m, r
-                ModRM m = decodeModRM(d, rexBits);
+                ModRM m = decodeModRM(st, d, rexBits);
                 if (!m.rm.isReg) {
                     throw unsupported(0x0F00L | op2, at);
                 }
                 int bits = width * 8;
-                long value = readReg(m.rm.reg, width);
-                int bit = (int) (readReg(m.reg, width) & (bits - 1));
+                long value = readReg(st, m.rm.reg, width);
+                int bit = (int) (readReg(st, m.reg, width) & (bits - 1));
                 boolean set = ((value >>> bit) & 1) != 0;
-                cf = set;
+                st.cf = set;
                 if (op2 == 0xAB) {
                     value |= 1L << bit;
-                    writeReg(m.rm.reg, width, value);
+                    writeReg(st, m.rm.reg, width, value);
                 } else if (op2 == 0xB3) {
                     value &= ~(1L << bit);
-                    writeReg(m.rm.reg, width, value);
+                    writeReg(st, m.rm.reg, width, value);
                 } else if (op2 == 0xBB) {
                     value ^= 1L << bit;
-                    writeReg(m.rm.reg, width, value);
+                    writeReg(st, m.rm.reg, width, value);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             case 0xBA -> { // BT / BTS / BTR / BTC r/m, immediate
-                ModRM m = decodeModRM(d, rexBits);
+                ModRM m = decodeModRM(st, d, rexBits);
                 if (!m.rm.isReg) {
                     throw unsupported(0x0F00L | op2, at);
                 }
                 int bit = d.u8() & ((width * 8) - 1);
-                long value = readReg(m.rm.reg, width);
+                long value = readReg(st, m.rm.reg, width);
                 boolean set = ((value >>> bit) & 1) != 0;
-                cf = set;
+                st.cf = set;
                 if (m.reg == 5) {
-                    writeReg(m.rm.reg, width, value | (1L << bit));
+                    writeReg(st, m.rm.reg, width, value | (1L << bit));
                 } else if (m.reg == 6) {
-                    writeReg(m.rm.reg, width, value & ~(1L << bit));
+                    writeReg(st, m.rm.reg, width, value & ~(1L << bit));
                 } else if (m.reg == 7) {
-                    writeReg(m.rm.reg, width, value ^ (1L << bit));
+                    writeReg(st, m.rm.reg, width, value ^ (1L << bit));
                 } else if (m.reg != 4) {
                     throw unsupported(0x0F00L | op2, at);
                 }
-                pc = d.pos;
+                st.pc = d.pos;
             }
             default -> throw unsupported(0x0F00L | op2, at);
         }

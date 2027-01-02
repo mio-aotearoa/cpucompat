@@ -6,6 +6,7 @@ package com.cpucompat.cpu.riscv;
 import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuState;
 import com.cpucompat.cpu.InstructionCache;
 import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.memory.Memory;
@@ -18,8 +19,21 @@ import com.cpucompat.sys.SyscallHandler;
  * atomics and privileged state are not implemented.
  */
 public final class Riscv32Cpu extends AbstractCpu {
+    /** Guest registers. Regions share the array and work on a copy of the other fields. */
+    private static final class State extends CpuState {
+        final long[] x;
+
+        State(long[] x) {
+            this.x = x;
+        }
+
+        void copyFrom(State other) {
+            pc = other.pc;
+        }
+    }
+
+    private final State state = new State(new long[32]);
     private static final long MASK = 0xFFFF_FFFFL;
-    private final long[] x = new long[32];
     private final InstructionCache insnCache = new InstructionCache();
     private final long[] csr = new long[4096];
 
@@ -34,20 +48,20 @@ public final class Riscv32Cpu extends AbstractCpu {
 
     @Override
     public void init(long entry, long stackPointer) {
-        java.util.Arrays.fill(x, 0);
+        java.util.Arrays.fill(state.x, 0);
         java.util.Arrays.fill(csr, 0);
-        pc = entry & MASK;
-        x[2] = stackPointer & MASK;
+        state.pc = entry & MASK;
+        state.x[2] = stackPointer & MASK;
     }
 
     @Override
     public long register(int index) {
-        return x[index];
+        return state.x[index];
     }
 
-    private void setX(int rd, long value) {
+    private void setX(State st, int rd, long value) {
         if (rd != 0) {
-            x[rd] = value & MASK;
+            st.x[rd] = value & MASK;
         }
     }
 
@@ -67,18 +81,35 @@ public final class Riscv32Cpu extends AbstractCpu {
     }
 
     @Override
-    public void executeInRegion(RegionInstruction instruction) {
-        execute(instruction.address, ((RegionInstruction.Word) instruction).word);
+    public CpuState enterRegion() {
+        State copy = new State(state.x);
+        copy.copyFrom(state);
+        return copy;
+    }
+
+    @Override
+    public void leaveRegion(CpuState copy) {
+        state.copyFrom((State) copy);
+    }
+
+    @Override
+    public long pc() {
+        return state.pc;
+    }
+
+    @Override
+    public void executeInRegion(CpuState st, RegionInstruction instruction) {
+        execute((State) st, instruction.address, ((RegionInstruction.Word) instruction).word);
     }
 
     @Override
     public void step() {
-        long at = pc;
-        execute(at, insnCache.fetch32(memory, at));
+        long at = state.pc;
+        execute(state, at, insnCache.fetch32(memory, at));
     }
 
     @HostCompilerDirectives.BytecodeInterpreterSwitch
-    private void execute(long at, long insn) {
+    private void execute(State st, long at, long insn) {
         long next = (at + 4) & MASK;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;
@@ -88,49 +119,49 @@ public final class Riscv32Cpu extends AbstractCpu {
 
         switch (opcode) {
             case 0x37 -> { // LUI
-                setX(rd, insn & 0xFFFFF000L);
-                pc = next;
+                setX(st, rd, insn & 0xFFFFF000L);
+                st.pc = next;
             }
             case 0x17 -> { // AUIPC
-                setX(rd, at + (insn & 0xFFFFF000L));
-                pc = next;
+                setX(st, rd, at + (insn & 0xFFFFF000L));
+                st.pc = next;
             }
             case 0x6F -> { // JAL
                 long imm = ((insn >>> 31) << 20)
                         | (((insn >>> 12) & 0xFF) << 12)
                         | (((insn >>> 20) & 1) << 11)
                         | (((insn >>> 21) & 0x3FF) << 1);
-                setX(rd, next);
-                pc = (at + sx(imm, 21)) & MASK;
+                setX(st, rd, next);
+                st.pc = (at + sx(imm, 21)) & MASK;
             }
             case 0x67 -> { // JALR
                 if (funct3 != 0) {
                     throw illegal(insn, at);
                 }
-                long target = (x[rs1] + sx((insn >>> 20) & 0xFFF, 12)) & ~1L & MASK;
-                setX(rd, next);
-                pc = target;
+                long target = (st.x[rs1] + sx((insn >>> 20) & 0xFFF, 12)) & ~1L & MASK;
+                setX(st, rd, next);
+                st.pc = target;
             }
             case 0x63 -> { // conditional branches
                 long imm = ((insn >>> 31) << 12)
                         | (((insn >>> 7) & 1) << 11)
                         | (((insn >>> 25) & 0x3F) << 5)
                         | (((insn >>> 8) & 0xF) << 1);
-                int a = (int) x[rs1];
-                int b = (int) x[rs2];
+                int a = (int) st.x[rs1];
+                int b = (int) st.x[rs2];
                 boolean take = switch (funct3) {
                     case 0 -> a == b;
                     case 1 -> a != b;
                     case 4 -> a < b;
                     case 5 -> a >= b;
-                    case 6 -> Long.compareUnsigned(x[rs1], x[rs2]) < 0;
-                    case 7 -> Long.compareUnsigned(x[rs1], x[rs2]) >= 0;
+                    case 6 -> Long.compareUnsigned(st.x[rs1], st.x[rs2]) < 0;
+                    case 7 -> Long.compareUnsigned(st.x[rs1], st.x[rs2]) >= 0;
                     default -> throw illegal(insn, at);
                 };
-                pc = take ? (at + sx(imm, 13)) & MASK : next;
+                st.pc = take ? (at + sx(imm, 13)) & MASK : next;
             }
             case 0x03 -> { // loads
-                long address = (x[rs1] + sx((insn >>> 20) & 0xFFF, 12)) & MASK;
+                long address = (st.x[rs1] + sx((insn >>> 20) & 0xFFF, 12)) & MASK;
                 long value;
                 switch (funct3) {
                     case 0 -> value = sx(memory.read8(address), 8);           // LB
@@ -140,24 +171,24 @@ public final class Riscv32Cpu extends AbstractCpu {
                     case 5 -> value = memory.read16(address);                 // LHU
                     default -> throw illegal(insn, at);
                 }
-                setX(rd, value);
-                pc = next;
+                setX(st, rd, value);
+                st.pc = next;
             }
             case 0x23 -> { // stores
                 long imm = ((insn >>> 25) << 5) | ((insn >>> 7) & 0x1F);
-                long address = (x[rs1] + sx(imm, 12)) & MASK;
-                long value = x[rs2];
+                long address = (st.x[rs1] + sx(imm, 12)) & MASK;
+                long value = st.x[rs2];
                 switch (funct3) {
                     case 0 -> memory.write8(address, (int) value);            // SB
                     case 1 -> memory.write16(address, (int) value);           // SH
                     case 2 -> memory.write32(address, value);                 // SW
                     default -> throw illegal(insn, at);
                 }
-                pc = next;
+                st.pc = next;
             }
             case 0x13 -> { // OP-IMM
                 long imm = sx((insn >>> 20) & 0xFFF, 12);
-                long a = x[rs1];
+                long a = st.x[rs1];
                 long result;
                 switch (funct3) {
                     case 0 -> result = a + imm;                               // ADDI
@@ -185,12 +216,12 @@ public final class Riscv32Cpu extends AbstractCpu {
                     case 7 -> result = a & imm;                               // ANDI
                     default -> throw illegal(insn, at);
                 }
-                setX(rd, result);
-                pc = next;
+                setX(st, rd, result);
+                st.pc = next;
             }
             case 0x33 -> { // OP
-                long a = x[rs1];
-                long b = x[rs2];
+                long a = st.x[rs1];
+                long b = st.x[rs2];
                 long funct7 = insn >>> 25;
                 long result;
                 if (funct7 == 0x01) { // M extension
@@ -226,26 +257,26 @@ public final class Riscv32Cpu extends AbstractCpu {
                 } else {
                     throw illegal(insn, at);
                 }
-                setX(rd, result);
-                pc = next;
+                setX(st, rd, result);
+                st.pc = next;
             }
-            case 0x0F -> pc = next; // FENCE / FENCE.I
+            case 0x0F -> st.pc = next; // FENCE / FENCE.I
             case 0x73 -> { // SYSTEM
                 if (insn == 0x0000_0073L) { // ECALL
-                    long number = x[17];
+                    long number = st.x[17];
                     long result = syscalls.dispatch(Arch.RISCV32, number,
-                            x[10], x[11], x[12], x[13], x[14], x[15]);
-                    setX(10, result);
-                    pc = next;
+                            st.x[10], st.x[11], st.x[12], st.x[13], st.x[14], st.x[15]);
+                    setX(st, 10, result);
+                    st.pc = next;
                 } else if (insn == 0x1050_0073L) { // WFI
-                    pc = next;
+                    st.pc = next;
                 } else if (insn == 0x3020_0073L) { // MRET
                     long mepc = csr[0x341];
-                    pc = mepc != 0 ? mepc & MASK : next;
+                    st.pc = mepc != 0 ? mepc & MASK : next;
                 } else if (funct3 == 1 || funct3 == 2 || funct3 == 3
                         || funct3 == 5 || funct3 == 6 || funct3 == 7) {
-                    execCsr(insn, rd, funct3, rs1);
-                    pc = next;
+                    execCsr(st, insn, rd, funct3, rs1);
+                    st.pc = next;
                 } else {
                     throw unsupported(insn, at);
                 }
@@ -254,13 +285,13 @@ public final class Riscv32Cpu extends AbstractCpu {
         }
     }
 
-    private void execCsr(long insn, int rd, int funct3, int rs1) {
+    private void execCsr(State st, long insn, int rd, int funct3, int rs1) {
         int csrIndex = (int) ((insn >>> 20) & 0xFFF);
         long old = csrIndex == 0xF14 ? 0 : (csrIndex >= 0xC00 && csrIndex <= 0xC02
                 ? 0 : csr[csrIndex]);
         boolean immediate = (funct3 & 4) != 0;
         int kind = funct3 & 3;
-        long source = immediate ? rs1 : x[rs1];
+        long source = immediate ? rs1 : st.x[rs1];
         boolean writes = kind == 1 || rs1 != 0;
         if (writes) {
             long value = switch (kind) {
@@ -272,7 +303,7 @@ public final class Riscv32Cpu extends AbstractCpu {
                 csr[csrIndex] = value & MASK;
             }
         }
-        setX(rd, old);
+        setX(st, rd, old);
     }
 
     private static long div(long a, long b) {

@@ -61,8 +61,18 @@ public abstract class AbstractCpu implements Cpu {
         return null;
     }
 
+    /** Returns a copy of the registers for {@link #executeInRegion}. */
+    public CpuState enterRegion() {
+        throw new UnsupportedOperationException();
+    }
+
+    /** Makes a state returned by {@link #enterRegion} the current one. */
+    public void leaveRegion(CpuState state) {
+        throw new UnsupportedOperationException();
+    }
+
     /** Executes an instruction returned by {@link #decodeForRegion}, updating pc like {@link #step}. */
-    public void executeInRegion(RegionInstruction instruction) {
+    public void executeInRegion(CpuState state, RegionInstruction instruction) {
         throw new UnsupportedOperationException();
     }
 
@@ -78,10 +88,10 @@ public abstract class AbstractCpu implements Cpu {
             if (steps >= limit) {
                 return -1;
             }
-            long at = pc;
+            long at = pc();
             step();
             steps++;
-            if (pc <= at) { // a backward jump may close a loop
+            if (pc() <= at) { // a backward jump may close a loop
                 steps += regions.run(limit - steps);
             }
         }

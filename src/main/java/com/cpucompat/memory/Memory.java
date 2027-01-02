@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.memory;
 
+import com.oracle.truffle.api.CompilerDirectives.CompilationFinal;
 import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
 import com.oracle.truffle.api.memory.ByteArraySupport;
 import java.util.HashMap;
@@ -24,22 +25,75 @@ public final class Memory {
             Math.max(64L << 20, Runtime.getRuntime().maxMemory() / 4 * 3);
     private static final long MAX_PAGES = MAX_MAPPED_BYTES >>> PAGE_SHIFT;
 
-    private final Map<Long, byte[]> pages = new HashMap<>();
+    private final Map<Long, Page> pages = new HashMap<>();
     private final Map<Long, Long> executablePageVersions = new HashMap<>();
-    // Direct-mapped software TLBs. The write table only holds non-executable pages, so a
-    // hit needs no code version update and every write to code takes the slow path.
-    private static final int TLB_SIZE = 1024;
-    private final long[] readPageNumbers = new long[TLB_SIZE];
-    private final byte[][] readPages = new byte[TLB_SIZE][];
-    private final long[] writePageNumbers = new long[TLB_SIZE];
-    private final byte[][] writePages = new byte[TLB_SIZE][];
-    private final long[] cachedExecPageNumbers = new long[TLB_SIZE];
-    private final long[] cachedExecVersions = new long[TLB_SIZE];
+    // Direct-mapped caches of the page map. The write cache only holds non-executable
+    // pages, so every write to code takes the slow path and changes the code version.
+    private static final int CACHE_SIZE = 1024;
+    private final Page[] readCache = new Page[CACHE_SIZE];
+    private final Page[] writeCache = new Page[CACHE_SIZE];
+    private final long[] cachedExecPageNumbers = new long[CACHE_SIZE];
+    private final long[] cachedExecVersions = new long[CACHE_SIZE];
     private long codeGeneration;
 
+    // Compiled code treats the windows as constants. Code that was compiled before a window
+    // was added is still correct, because it falls back to the page map.
+    private static final Window NO_WINDOW = new Window(0, 0);
+    /** Most bytes that one window may reserve. */
+    private static final long MAX_WINDOW_SIZE = Math.min(64L << 20, alignDown(Runtime.getRuntime().maxMemory() / 16));
+    @CompilationFinal private Window imageWindow = NO_WINDOW;
+    @CompilationFinal private Window stackWindow = NO_WINDOW;
+    @CompilationFinal private Window mmapWindow = NO_WINDOW;
+
+    /** Storage of one mapped page. */
+    private record Page(long number, byte[] data, int offset) {
+    }
+
+    /**
+     * A range of guest addresses with contiguous storage, so that an access needs no page
+     * lookup. Pages in the range still have to be mapped one by one.
+     */
+    private static final class Window {
+        static final byte READ = 1;
+        static final byte READ_WRITE = 2;
+
+        final long base;
+        final long size;
+        final byte[] data;
+        /** What the fast path may do with each page; 0 if nothing. */
+        final byte[] access;
+
+        Window(long base, long size) {
+            this.base = base;
+            this.size = size;
+            this.data = new byte[(int) size];
+            this.access = new byte[(int) (size >>> PAGE_SHIFT)];
+        }
+
+        boolean contains(long address) {
+            return Long.compareUnsigned(address - base, size) < 0;
+        }
+
+        /** Access to the page of an address; 0 if the address is outside of the window. */
+        int accessTo(long address) {
+            long page = (address - base) >>> PAGE_SHIFT;
+            return Long.compareUnsigned(page, access.length) < 0 ? access[(int) page] : 0;
+        }
+
+        boolean canRead(long address) {
+            return accessTo(address) != 0;
+        }
+
+        boolean canWrite(long address) {
+            return accessTo(address) == READ_WRITE;
+        }
+
+        int index(long address) {
+            return (int) (address - base);
+        }
+    }
+
     public Memory() {
-        java.util.Arrays.fill(readPageNumbers, Long.MIN_VALUE);
-        java.util.Arrays.fill(writePageNumbers, Long.MIN_VALUE);
         java.util.Arrays.fill(cachedExecPageNumbers, Long.MIN_VALUE);
     }
 
@@ -66,11 +120,77 @@ public final class Memory {
             throw new GuestMemoryLimitException(size);
         }
         for (long page = first; ; page++) {
-            pages.computeIfAbsent(page, k -> new byte[PAGE_SIZE]);
+            if (!pages.containsKey(page)) {
+                addPage(page);
+            }
             if (page == last) {
                 break;
             }
         }
+    }
+
+    private void addPage(long number) {
+        long address = number << PAGE_SHIFT;
+        Window window = windowOf(address);
+        if (window == null) {
+            pages.put(number, new Page(number, new byte[PAGE_SIZE], 0));
+        } else {
+            pages.put(number, new Page(number, window.data, window.index(address)));
+            window.access[window.index(address) >>> PAGE_SHIFT] =
+                    executablePageVersions.containsKey(number) ? Window.READ : Window.READ_WRITE;
+        }
+    }
+
+    private Window windowOf(long address) {
+        return imageWindow.contains(address) ? imageWindow
+                : stackWindow.contains(address) ? stackWindow
+                : mmapWindow.contains(address) ? mmapWindow : null;
+    }
+
+    /** Makes accesses to the program image and to the heap that grows after it fast. */
+    public void optimizeImage(long start, long end, long heapReserve) {
+        imageWindow = createWindow(start, end + heapReserve);
+    }
+
+    /** Makes accesses to the stack fast. */
+    public void optimizeStack(long start, long end) {
+        stackWindow = createWindow(start, end);
+    }
+
+    /** Makes accesses fast in a range that will hold mappings. Only the first call has an effect. */
+    public void optimizeMappings(long start, long end) {
+        if (mmapWindow == NO_WINDOW) {
+            mmapWindow = createWindow(start, end);
+        }
+    }
+
+    /** Creates a window and moves the pages that are already mapped there into it. */
+    private Window createWindow(long start, long end) {
+        long first = alignDown(start);
+        long size = Math.min(alignUp(end) - first, MAX_WINDOW_SIZE);
+        if (size <= 0 || first + size < first) {
+            return NO_WINDOW;
+        }
+        for (Window other : new Window[] {imageWindow, stackWindow, mmapWindow}) {
+            if (other.size > 0 && first < other.base + other.size && other.base < first + size) {
+                return NO_WINDOW;
+            }
+        }
+        Window window = new Window(first, size);
+        for (long address = first; address < first + size; address += PAGE_SIZE) {
+            long number = address >>> PAGE_SHIFT;
+            Page old = pages.get(number);
+            if (old != null) {
+                int index = window.index(address);
+                System.arraycopy(old.data, old.offset, window.data, index, PAGE_SIZE);
+                pages.put(number, new Page(number, window.data, index));
+                window.access[index >>> PAGE_SHIFT] =
+                        executablePageVersions.containsKey(number) ? Window.READ : Window.READ_WRITE;
+            }
+        }
+        java.util.Arrays.fill(readCache, null);
+        java.util.Arrays.fill(writeCache, null);
+        return window;
     }
 
     private long mappedPages(long first, long last) {
@@ -92,10 +212,10 @@ public final class Memory {
         long done = 0;
         while (done < size) {
             long current = start + done;
-            byte[] p = writePage(current, 1);
+            Page p = writePage(current, 1);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = (int) Math.min(size - done, PAGE_SIZE - inPage);
-            java.util.Arrays.fill(p, inPage, inPage + chunk, (byte) 0);
+            java.util.Arrays.fill(p.data, p.offset + inPage, p.offset + inPage + chunk, (byte) 0);
             done += chunk;
         }
     }
@@ -106,9 +226,11 @@ public final class Memory {
         long last = (start + size - 1) >>> PAGE_SHIFT;
         for (long page = first; ; page++) {
             executablePageVersions.putIfAbsent(page, 0L);
-            int slot = (int) page & (TLB_SIZE - 1);
-            if (writePageNumbers[slot] == page) {
-                writePageNumbers[slot] = Long.MIN_VALUE;
+            int slot = (int) page & (CACHE_SIZE - 1);
+            writeCache[slot] = null;
+            Window window = windowOf(page << PAGE_SHIFT);
+            if (window != null && pages.containsKey(page)) {
+                window.access[window.index(page << PAGE_SHIFT) >>> PAGE_SHIFT] = Window.READ;
             }
             if (page == last) break;
         }
@@ -120,7 +242,7 @@ public final class Memory {
 
     public long codeVersion(long address) {
         long page = address >>> PAGE_SHIFT;
-        int slot = (int) page & (TLB_SIZE - 1);
+        int slot = (int) page & (CACHE_SIZE - 1);
         if (cachedExecPageNumbers[slot] == page) {
             return cachedExecVersions[slot];
         }
@@ -133,244 +255,396 @@ public final class Memory {
         return version;
     }
 
-    private byte[] readPage(long address, int size) {
-        long page = address >>> PAGE_SHIFT;
-        int slot = (int) page & (TLB_SIZE - 1);
-        if (readPageNumbers[slot] == page) {
-            return readPages[slot];
+    private Page readPage(long address, int size) {
+        long number = address >>> PAGE_SHIFT;
+        int slot = (int) number & (CACHE_SIZE - 1);
+        Page page = readCache[slot];
+        if (page == null || page.number != number) {
+            page = pages.get(number);
+            if (page == null) {
+                throw new MemoryFault(address, false, size);
+            }
+            readCache[slot] = page;
         }
-        return readPageSlow(address, size);
+        return page;
     }
 
     /** Returns the page for a write and, if it holds code, marks the code as changed. */
-    private byte[] writePage(long address, int size) {
-        long page = address >>> PAGE_SHIFT;
-        int slot = (int) page & (TLB_SIZE - 1);
-        if (writePageNumbers[slot] == page) {
-            return writePages[slot];
+    private Page writePage(long address, int size) {
+        long number = address >>> PAGE_SHIFT;
+        int slot = (int) number & (CACHE_SIZE - 1);
+        Page page = writeCache[slot];
+        if (page != null && page.number == number) {
+            return page;
         }
-        return writePageSlow(address, size);
-    }
-
-    @TruffleBoundary
-    private byte[] readPageSlow(long address, int size) {
-        long page = address >>> PAGE_SHIFT;
-        byte[] data = pages.get(page);
-        if (data == null) {
-            throw new MemoryFault(address, false, size);
-        }
-        int slot = (int) page & (TLB_SIZE - 1);
-        readPageNumbers[slot] = page;
-        readPages[slot] = data;
-        return data;
-    }
-
-    @TruffleBoundary
-    private byte[] writePageSlow(long address, int size) {
-        long page = address >>> PAGE_SHIFT;
-        byte[] data = pages.get(page);
-        if (data == null) {
+        page = pages.get(number);
+        if (page == null) {
             throw new MemoryFault(address, true, size);
         }
-        int slot = (int) page & (TLB_SIZE - 1);
-        Long version = executablePageVersions.get(page);
+        Long version = executablePageVersions.get(number);
         if (version == null) {
-            writePageNumbers[slot] = page;
-            writePages[slot] = data;
-            return data;
+            writeCache[slot] = page;
+            return page;
         }
-        executablePageVersions.put(page, version + 1);
-        if (cachedExecPageNumbers[slot] == page) {
+        executablePageVersions.put(number, version + 1);
+        if (cachedExecPageNumbers[slot] == number) {
             cachedExecVersions[slot] = version + 1;
         }
         codeGeneration++;
-        return data;
+        return page;
     }
 
     public int read8(long address) {
-        byte[] p = readPage(address, 1);
-        return p[(int) (address & PAGE_MASK)] & 0xFF;
+        if (imageWindow.canRead(address)) {
+            return imageWindow.data[imageWindow.index(address)] & 0xFF;
+        }
+        if (stackWindow.canRead(address)) {
+            return stackWindow.data[stackWindow.index(address)] & 0xFF;
+        }
+        if (mmapWindow.canRead(address)) {
+            return mmapWindow.data[mmapWindow.index(address)] & 0xFF;
+        }
+        return read8Slow(address);
+    }
+
+    @TruffleBoundary
+    private int read8Slow(long address) {
+        Page page = readPage(address, 1);
+        return page.data[page.offset + (int) (address & PAGE_MASK)] & 0xFF;
+    }
+
+    public void write8(long address, int value) {
+        if (imageWindow.canWrite(address)) {
+            imageWindow.data[imageWindow.index(address)] = (byte) value;
+        } else if (stackWindow.canWrite(address)) {
+            stackWindow.data[stackWindow.index(address)] = (byte) value;
+        } else if (mmapWindow.canWrite(address)) {
+            mmapWindow.data[mmapWindow.index(address)] = (byte) value;
+        } else {
+            write8Slow(address, value);
+        }
+    }
+
+    @TruffleBoundary
+    private void write8Slow(long address, int value) {
+        Page page = writePage(address, 1);
+        page.data[page.offset + (int) (address & PAGE_MASK)] = (byte) value;
     }
 
     public int read16(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = readPage(address, 2);
-            return Short.toUnsignedInt(LITTLE.getShort(p, (int) (address & PAGE_MASK)));
+            if (imageWindow.canRead(address)) {
+                return Short.toUnsignedInt(LITTLE.getShort(imageWindow.data, imageWindow.index(address)));
+            }
+            if (stackWindow.canRead(address)) {
+                return Short.toUnsignedInt(LITTLE.getShort(stackWindow.data, stackWindow.index(address)));
+            }
+            if (mmapWindow.canRead(address)) {
+                return Short.toUnsignedInt(LITTLE.getShort(mmapWindow.data, mmapWindow.index(address)));
+            }
         }
-        return read16Crossing(address);
+        return read16Slow(address);
     }
 
     @TruffleBoundary
-    private int read16Crossing(long address) {
+    private int read16Slow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            Page page = readPage(address, 2);
+            return Short.toUnsignedInt(LITTLE.getShort(page.data, page.offset + (int) (address & PAGE_MASK)));
+        }
         return read8(address) | (read8(address + 1) << 8);
-    }
-
-    public long read32(long address) {
-        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = readPage(address, 4);
-            return Integer.toUnsignedLong(LITTLE.getInt(p, (int) (address & PAGE_MASK)));
-        }
-        return read32Crossing(address);
-    }
-
-    @TruffleBoundary
-    private long read32Crossing(long address) {
-        return (read8(address)
-                | (read8(address + 1) << 8)
-                | (read8(address + 2) << 16)
-                | ((long) read8(address + 3) << 24)) & 0xFFFF_FFFFL;
-    }
-
-    public long read64(long address) {
-        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = readPage(address, 8);
-            return LITTLE.getLong(p, (int) (address & PAGE_MASK));
-        }
-        return read64Crossing(address);
-    }
-
-    @TruffleBoundary
-    private long read64Crossing(long address) {
-        return read32(address) | (read32(address + 4) << 32);
-    }
-
-    public void write8(long address, int value) {
-        byte[] p = writePage(address, 1);
-        p[(int) (address & PAGE_MASK)] = (byte) value;
     }
 
     public void write16(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = writePage(address, 2);
-            LITTLE.putShort(p, (int) (address & PAGE_MASK), (short) value);
-            return;
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putShort(imageWindow.data, imageWindow.index(address), (short) value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                LITTLE.putShort(stackWindow.data, stackWindow.index(address), (short) value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                LITTLE.putShort(mmapWindow.data, mmapWindow.index(address), (short) value);
+                return;
+            }
         }
-        write16Crossing(address, value);
+        write16Slow(address, value);
     }
 
     @TruffleBoundary
-    private void write16Crossing(long address, int value) {
+    private void write16Slow(long address, int value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            Page page = writePage(address, 2);
+            LITTLE.putShort(page.data, page.offset + (int) (address & PAGE_MASK), (short) value);
+            return;
+        }
         write8(address, value);
         write8(address + 1, value >>> 8);
     }
 
-    public void write32(long address, long value) {
+    public long read32(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = writePage(address, 4);
-            LITTLE.putInt(p, (int) (address & PAGE_MASK), (int) value);
-            return;
+            if (imageWindow.canRead(address)) {
+                return Integer.toUnsignedLong(LITTLE.getInt(imageWindow.data, imageWindow.index(address)));
+            }
+            if (stackWindow.canRead(address)) {
+                return Integer.toUnsignedLong(LITTLE.getInt(stackWindow.data, stackWindow.index(address)));
+            }
+            if (mmapWindow.canRead(address)) {
+                return Integer.toUnsignedLong(LITTLE.getInt(mmapWindow.data, mmapWindow.index(address)));
+            }
         }
-        write32Crossing(address, value);
+        return read32Slow(address);
     }
 
     @TruffleBoundary
-    private void write32Crossing(long address, long value) {
-        write8(address, (int) value);
-        write8(address + 1, (int) (value >>> 8));
-        write8(address + 2, (int) (value >>> 16));
-        write8(address + 3, (int) (value >>> 24));
+    private long read32Slow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            Page page = readPage(address, 4);
+            return Integer.toUnsignedLong(LITTLE.getInt(page.data, page.offset + (int) (address & PAGE_MASK)));
+        }
+        return read16(address) | ((long) read16(address + 2) << 16);
+    }
+
+    public void write32(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putInt(imageWindow.data, imageWindow.index(address), (int) value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                LITTLE.putInt(stackWindow.data, stackWindow.index(address), (int) value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                LITTLE.putInt(mmapWindow.data, mmapWindow.index(address), (int) value);
+                return;
+            }
+        }
+        write32Slow(address, value);
+    }
+
+    @TruffleBoundary
+    private void write32Slow(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            Page page = writePage(address, 4);
+            LITTLE.putInt(page.data, page.offset + (int) (address & PAGE_MASK), (int) value);
+            return;
+        }
+        write16(address, (int) value);
+        write16(address + 2, (int) (value >>> 16));
+    }
+
+    public long read64(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            if (imageWindow.canRead(address)) {
+                return LITTLE.getLong(imageWindow.data, imageWindow.index(address));
+            }
+            if (stackWindow.canRead(address)) {
+                return LITTLE.getLong(stackWindow.data, stackWindow.index(address));
+            }
+            if (mmapWindow.canRead(address)) {
+                return LITTLE.getLong(mmapWindow.data, mmapWindow.index(address));
+            }
+        }
+        return read64Slow(address);
+    }
+
+    @TruffleBoundary
+    private long read64Slow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            Page page = readPage(address, 8);
+            return LITTLE.getLong(page.data, page.offset + (int) (address & PAGE_MASK));
+        }
+        return read32(address) | (read32(address + 4) << 32);
     }
 
     public void write64(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = writePage(address, 8);
-            LITTLE.putLong(p, (int) (address & PAGE_MASK), value);
-            return;
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putLong(imageWindow.data, imageWindow.index(address), value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                LITTLE.putLong(stackWindow.data, stackWindow.index(address), value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                LITTLE.putLong(mmapWindow.data, mmapWindow.index(address), value);
+                return;
+            }
         }
-        write64Crossing(address, value);
+        write64Slow(address, value);
     }
 
     @TruffleBoundary
-    private void write64Crossing(long address, long value) {
+    private void write64Slow(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            Page page = writePage(address, 8);
+            LITTLE.putLong(page.data, page.offset + (int) (address & PAGE_MASK), value);
+            return;
+        }
         write32(address, value);
         write32(address + 4, value >>> 32);
     }
 
     public int read16BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = readPage(address, 2);
-            return Short.toUnsignedInt(BIG.getShort(p, (int) (address & PAGE_MASK)));
+            if (imageWindow.canRead(address)) {
+                return Short.toUnsignedInt(BIG.getShort(imageWindow.data, imageWindow.index(address)));
+            }
+            if (stackWindow.canRead(address)) {
+                return Short.toUnsignedInt(BIG.getShort(stackWindow.data, stackWindow.index(address)));
+            }
+            if (mmapWindow.canRead(address)) {
+                return Short.toUnsignedInt(BIG.getShort(mmapWindow.data, mmapWindow.index(address)));
+            }
         }
-        return read16BECrossing(address);
+        return read16BESlow(address);
     }
 
     @TruffleBoundary
-    private int read16BECrossing(long address) {
-        return (read8(address) << 8) | read8(address + 1);
-    }
-
-    public long read32BE(long address) {
-        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = readPage(address, 4);
-            return Integer.toUnsignedLong(BIG.getInt(p, (int) (address & PAGE_MASK)));
+    private int read16BESlow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            Page page = readPage(address, 2);
+            return Short.toUnsignedInt(BIG.getShort(page.data, page.offset + (int) (address & PAGE_MASK)));
         }
-        return read32BECrossing(address);
-    }
-
-    @TruffleBoundary
-    private long read32BECrossing(long address) {
-        return ((long) read8(address) << 24)
-                | (read8(address + 1) << 16)
-                | (read8(address + 2) << 8)
-                | read8(address + 3);
-    }
-
-    public long read64BE(long address) {
-        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = readPage(address, 8);
-            return BIG.getLong(p, (int) (address & PAGE_MASK));
-        }
-        return read64BECrossing(address);
-    }
-
-    @TruffleBoundary
-    private long read64BECrossing(long address) {
-        return (read32BE(address) << 32) | read32BE(address + 4);
+        return read8(address + 1) | (read8(address) << 8);
     }
 
     public void write16BE(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = writePage(address, 2);
-            BIG.putShort(p, (int) (address & PAGE_MASK), (short) value);
-            return;
+            if (imageWindow.canWrite(address)) {
+                BIG.putShort(imageWindow.data, imageWindow.index(address), (short) value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                BIG.putShort(stackWindow.data, stackWindow.index(address), (short) value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                BIG.putShort(mmapWindow.data, mmapWindow.index(address), (short) value);
+                return;
+            }
         }
-        write16BECrossing(address, value);
+        write16BESlow(address, value);
     }
 
     @TruffleBoundary
-    private void write16BECrossing(long address, int value) {
+    private void write16BESlow(long address, int value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            Page page = writePage(address, 2);
+            BIG.putShort(page.data, page.offset + (int) (address & PAGE_MASK), (short) value);
+            return;
+        }
         write8(address, value >>> 8);
         write8(address + 1, value);
     }
 
-    public void write32BE(long address, long value) {
+    public long read32BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = writePage(address, 4);
-            BIG.putInt(p, (int) (address & PAGE_MASK), (int) value);
-            return;
+            if (imageWindow.canRead(address)) {
+                return Integer.toUnsignedLong(BIG.getInt(imageWindow.data, imageWindow.index(address)));
+            }
+            if (stackWindow.canRead(address)) {
+                return Integer.toUnsignedLong(BIG.getInt(stackWindow.data, stackWindow.index(address)));
+            }
+            if (mmapWindow.canRead(address)) {
+                return Integer.toUnsignedLong(BIG.getInt(mmapWindow.data, mmapWindow.index(address)));
+            }
         }
-        write32BECrossing(address, value);
+        return read32BESlow(address);
     }
 
     @TruffleBoundary
-    private void write32BECrossing(long address, long value) {
-        write8(address, (int) (value >>> 24));
-        write8(address + 1, (int) (value >>> 16));
-        write8(address + 2, (int) (value >>> 8));
-        write8(address + 3, (int) value);
+    private long read32BESlow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            Page page = readPage(address, 4);
+            return Integer.toUnsignedLong(BIG.getInt(page.data, page.offset + (int) (address & PAGE_MASK)));
+        }
+        return read16BE(address + 2) | ((long) read16BE(address) << 16);
+    }
+
+    public void write32BE(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            if (imageWindow.canWrite(address)) {
+                BIG.putInt(imageWindow.data, imageWindow.index(address), (int) value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                BIG.putInt(stackWindow.data, stackWindow.index(address), (int) value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                BIG.putInt(mmapWindow.data, mmapWindow.index(address), (int) value);
+                return;
+            }
+        }
+        write32BESlow(address, value);
+    }
+
+    @TruffleBoundary
+    private void write32BESlow(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            Page page = writePage(address, 4);
+            BIG.putInt(page.data, page.offset + (int) (address & PAGE_MASK), (int) value);
+            return;
+        }
+        write16BE(address, (int) (value >>> 16));
+        write16BE(address + 2, (int) value);
+    }
+
+    public long read64BE(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            if (imageWindow.canRead(address)) {
+                return BIG.getLong(imageWindow.data, imageWindow.index(address));
+            }
+            if (stackWindow.canRead(address)) {
+                return BIG.getLong(stackWindow.data, stackWindow.index(address));
+            }
+            if (mmapWindow.canRead(address)) {
+                return BIG.getLong(mmapWindow.data, mmapWindow.index(address));
+            }
+        }
+        return read64BESlow(address);
+    }
+
+    @TruffleBoundary
+    private long read64BESlow(long address) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            Page page = readPage(address, 8);
+            return BIG.getLong(page.data, page.offset + (int) (address & PAGE_MASK));
+        }
+        return read32BE(address + 4) | (read32BE(address) << 32);
     }
 
     public void write64BE(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = writePage(address, 8);
-            BIG.putLong(p, (int) (address & PAGE_MASK), value);
-            return;
+            if (imageWindow.canWrite(address)) {
+                BIG.putLong(imageWindow.data, imageWindow.index(address), value);
+                return;
+            }
+            if (stackWindow.canWrite(address)) {
+                BIG.putLong(stackWindow.data, stackWindow.index(address), value);
+                return;
+            }
+            if (mmapWindow.canWrite(address)) {
+                BIG.putLong(mmapWindow.data, mmapWindow.index(address), value);
+                return;
+            }
         }
-        write64BECrossing(address, value);
+        write64BESlow(address, value);
     }
 
     @TruffleBoundary
-    private void write64BECrossing(long address, long value) {
+    private void write64BESlow(long address, long value) {
+        if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            Page page = writePage(address, 8);
+            BIG.putLong(page.data, page.offset + (int) (address & PAGE_MASK), value);
+            return;
+        }
         write32BE(address, value >>> 32);
         write32BE(address + 4, value);
     }
@@ -385,10 +659,10 @@ public final class Memory {
         int done = 0;
         while (done < length) {
             long current = address + done;
-            byte[] p = readPage(current, length);
+            Page p = readPage(current, length);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = Math.min(length - done, PAGE_SIZE - inPage);
-            System.arraycopy(p, inPage, destination, offset + done, chunk);
+            System.arraycopy(p.data, p.offset + inPage, destination, offset + done, chunk);
             done += chunk;
         }
     }
@@ -397,10 +671,10 @@ public final class Memory {
         int done = 0;
         while (done < length) {
             long current = address + done;
-            byte[] p = writePage(current, length);
+            Page p = writePage(current, length);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = Math.min(length - done, PAGE_SIZE - inPage);
-            System.arraycopy(source, offset + done, p, inPage, chunk);
+            System.arraycopy(source, offset + done, p.data, p.offset + inPage, chunk);
             done += chunk;
         }
     }
