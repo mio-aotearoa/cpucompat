@@ -80,7 +80,7 @@ class Pi32V2CpuTest {
         halfwords.add(liU8(1, 37));
         halfwords.add(0x0021);                // syscall
 
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(0, 0x10000);
         long address = CODE;
         for (int word : halfwords) {

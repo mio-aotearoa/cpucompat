@@ -72,7 +72,7 @@ class RiscvCpuTest {
         code.add(ecall());
         code.set(branchIndex, b(0, 14, 15, (successIndex - branchIndex) * 4));
 
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int index = 0; index < code.size(); index++) {

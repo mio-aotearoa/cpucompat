@@ -34,7 +34,7 @@ class X86CpuTest {
                 0xB8, 0x3C, 0x00, 0x00, 0x00,             // mov eax, 60
                 0x0F, 0x05                                // syscall
         );
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int index = 0; index < program.length; index++) {
@@ -66,7 +66,7 @@ class X86CpuTest {
                 0xB8, 0x3C, 0x00, 0x00, 0x00,             // mov eax, 60
                 0x0F, 0x05                                // syscall
         );
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int index = 0; index < program.length; index++) {

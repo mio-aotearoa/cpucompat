@@ -53,7 +53,7 @@ class XtensaCpuTest {
         code.add(movi(6, 0));
         code.add(syscall());
 
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         long address = CODE;

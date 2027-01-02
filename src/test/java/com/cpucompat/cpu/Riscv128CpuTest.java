@@ -43,7 +43,7 @@ class Riscv128CpuTest {
         code.add(addi(17, 0, 93));
         code.add(0x0000_0073);                                     // ecall
 
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int i = 0; i < code.size(); i++) {

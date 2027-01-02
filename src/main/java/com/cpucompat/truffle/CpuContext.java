@@ -88,8 +88,12 @@ public final class CpuContext {
     }
 
     private int runFresh(byte[] image) {
-        Memory memory = new Memory();
+        if (machine != null) {
+            machine.memory.close();
+            machine = null;
+        }
         OptionValues options = env.getOptions();
+        Memory memory = Memory.create(!options.get(CpuLanguage.SafeMemory));
         String rootPrefix = options.get(CpuLanguage.RootPrefix);
         Program program = loadProgram(image, null, memory, rootPrefix);
         LoadedElf elf = program.main;
@@ -152,6 +156,14 @@ public final class CpuContext {
         long startEntry = program.interpreter != null ? program.interpreter.entry() : program.main.entry();
         reused.cpu.init(startEntry, stackPointer);
         return runCpu(reused.cpu, program.main, maxSteps);
+    }
+
+    /** Releases native guest memory when the context is disposed. */
+    void close() {
+        if (machine != null) {
+            machine.memory.close();
+            machine = null;
+        }
     }
 
     /** Loads the image and, if the image requests one, its ELF interpreter. */

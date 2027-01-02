@@ -33,6 +33,7 @@ public final class Main {
             options:
               --max-steps N   stop after N guest instructions (0 = unlimited)
               --allow-llvm    allow trusted LLVM bitcode full host access
+              --safe-memory   use managed Java arrays for guest memory
               --trace         write guest system calls to stderr
               -strace         alias for --trace
               -L PATH         accept a QEMU guest root prefix (not needed for static ELF)
@@ -119,6 +120,7 @@ public final class Main {
         long maxSteps = 100_000_000L;
         boolean trace;
         boolean allowLlvm;
+        boolean safeMemory;
         String path;
         String rootPrefix = "";
         String encodedEnv = "";
@@ -158,6 +160,7 @@ public final class Main {
                             .option("engine.WarnInterpreterOnly", "false")
                             .option("cpucompat.MaxSteps", Long.toString(options.maxSteps))
                             .option("cpucompat.Trace", Boolean.toString(options.trace))
+                            .option("cpucompat.SafeMemory", Boolean.toString(options.safeMemory))
                             .option("cpucompat.GuestEnv", options.encodedEnv)
                             .option("cpucompat.RootPrefix", options.rootPrefix)
                             .arguments(CpuLanguage.ID, options.guestArguments);
@@ -197,6 +200,7 @@ public final class Main {
             Options options = new Options();
             boolean trace = false;
             boolean allowLlvm = false;
+            boolean safeMemory = false;
             String path = null;
             String argv0 = null;
             Map<String, String> guestEnvironment = new LinkedHashMap<>();
@@ -215,6 +219,10 @@ public final class Main {
                     }
                     if (argument.equals("--allow-llvm")) {
                         allowLlvm = true;
+                        continue;
+                    }
+                    if (argument.equals("--safe-memory")) {
+                        safeMemory = true;
                         continue;
                     }
                     if (argument.equals("--trace") || argument.equals("-strace")) {
@@ -328,6 +336,7 @@ public final class Main {
             }
             options.trace = trace;
             options.allowLlvm = allowLlvm;
+            options.safeMemory = safeMemory;
             options.path = path;
             options.guestArguments = guestArguments.toArray(String[]::new);
             options.encodedEnv = envText.length() == 0 ? ""

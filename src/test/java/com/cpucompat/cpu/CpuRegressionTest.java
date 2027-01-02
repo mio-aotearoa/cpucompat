@@ -39,7 +39,7 @@ class CpuRegressionTest {
     /** Loads little-endian code given as hex and runs the requested number of steps. */
     private static <T extends AbstractCpu> T run(BiFunction<Memory, SyscallHandler, T> factory,
                                                  String hex, int steps) {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x8000);
         memory.writeBytes(CODE, HexFormat.of().parseHex(hex.replace(" ", "")));
         T cpu = factory.apply(memory, syscalls(memory, false));
@@ -162,7 +162,7 @@ class CpuRegressionTest {
 
     @Test
     void darwinErrorsUseTheCarryFlag() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.writeBytes(CODE, HexFormat.of().parseHex(words(
                 0xD280_0090,    // mov x16, #4 (write)
@@ -180,7 +180,7 @@ class CpuRegressionTest {
 
     @Test
     void guestMemoryIsLimited() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         assertThrows(GuestMemoryLimitException.class,
                 () -> memory.mapRegion(0x1_0000_0000L, Memory.MAX_MAPPED_BYTES + Memory.PAGE_SIZE));
         assertFalse(memory.isMapped(0x1_0000_0000L));
@@ -191,7 +191,7 @@ class CpuRegressionTest {
 
     @Test
     void fixedMappingsReplaceOldContents() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(0x10000, 0x1000);
         memory.write8(0x10010, 0xAA);
         SyscallHandler handler = syscalls(memory, false);
@@ -204,7 +204,7 @@ class CpuRegressionTest {
 
     @Test
     void sixteenBitHeapGrowsUpToTheStack() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(0, 0x10000);
         SyscallHandler handler = new SyscallHandler(memory, 0x2000, InputStream.nullInputStream(),
                 new ByteArrayOutputStream(), new ByteArrayOutputStream(), false, 16, false);

@@ -32,7 +32,7 @@ class X86_16CpuTest {
             (byte) 0xBB, 0x09, 0x00,       // mov bx, 9
             (byte) 0xCD, (byte) 0x80       // int 0x80
         };
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(0, 0x10000);
         for (int i = 0; i < code.length; i++) {
             memory.write8(CODE + i, code[i] & 0xFF);

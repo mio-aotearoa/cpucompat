@@ -35,7 +35,7 @@ class ArmCpuTest {
                 0xE3A07001, // mov r7, #1 (ARM exit)
                 0xEF000000  // svc #0
         };
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int index = 0; index < code.length; index++) {

@@ -12,7 +12,7 @@ No native code from the guest is executed on the host.
 
 ## Build and run
 
-Requirements: JDK 21 or newer and Maven 3.9 or newer.
+Requirements: JDK 25 or newer and Maven 3.9 or newer.
 
 ```sh
 mvn package
@@ -66,9 +66,16 @@ usage: cpucompat [options] <program> [guest arguments...]
 options:
   --max-steps N   stop after N guest instructions (0 = unlimited)
   --allow-llvm    allow trusted LLVM bitcode full host access
+  --safe-memory   use managed Java arrays for guest memory
   --trace         write guest system calls to stderr
   -h, --help      show this help
 ```
+
+Guest memory has two modes. By default, trusted guest code uses off-heap memory
+from an arena and raw pointer access. This is the fastest mode. Use
+`--safe-memory` (or the Polyglot option `cpucompat.SafeMemory=true`) to keep
+guest memory in managed Java arrays instead. The default falls back to safe
+memory on hosts that are not little-endian.
 
 The CLI also recognizes WebAssembly and LLVM bitcode by magic bytes or by
 the `.wasm` and `.bc` extensions. GraalWasm runs a WASI `_start` or a
@@ -90,7 +97,8 @@ try (Context context = Context.newBuilder("cpucompat")
 }
 ```
 
-Truffle language options are `cpucompat.MaxSteps` and `cpucompat.Trace`.
+Truffle language options are `cpucompat.MaxSteps`, `cpucompat.Trace` and
+`cpucompat.SafeMemory`.
 `cpucompat.Regions` and `cpucompat.RegionThreshold` control the compiler, see
 [How the GraalVM part works](#how-the-graalvm-part-works).
 
@@ -568,7 +576,7 @@ dependencies or copied into this project.
 src/main/java/com/cpucompat/
   Main.java                 CLI
   Arch.java                 supported ELF machines
-  memory/Memory.java        sparse 4 KiB page memory, little-endian access
+  memory/Memory.java        sparse 4 KiB page memory (native or managed storage)
   elf/ElfLoader.java        static ELF32/ELF64 loader
   elf/MachOLoader.java      static Mach-O x86-64 and arm64 loader
   sys/SyscallHandler.java   Linux user-mode system calls

@@ -55,7 +55,7 @@ class RegionsTest {
     }
 
     private static RiscvCpu cpu(boolean regions, int[] data, int... code) {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, Memory.PAGE_SIZE);
         memory.mapRegion(DATA, Memory.PAGE_SIZE);
         for (int i = 0; i < code.length; i++) {

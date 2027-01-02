@@ -23,9 +23,11 @@ public final class SystemEmulator {
         String append = "console=ttyS0";
         long memMB = 256;
         long maxSteps = 0;
+        boolean safeMemory = false;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
-            if (a.equals("-kernel")) { kernel = args[++i]; }
+            if (a.equals("--safe-memory")) { safeMemory = true; }
+            else if (a.equals("-kernel")) { kernel = args[++i]; }
             else if (a.equals("-bios")) { bios = args[++i]; }
             else if (a.equals("-dtb")) { dtbPath = args[++i]; }
             else if (a.equals("-initrd")) { initrdPath = args[++i]; }
@@ -41,7 +43,7 @@ public final class SystemEmulator {
             return 2;
         }
         try {
-            return runSystem(kernel, bios, dtbPath, initrdPath, append, memMB, maxSteps, out, err);
+            return runSystem(kernel, bios, dtbPath, initrdPath, append, memMB, maxSteps, out, err, safeMemory);
         } catch (Exception e) {
             err.println("cpucompat: " + e);
             return 1;
@@ -49,9 +51,10 @@ public final class SystemEmulator {
     }
 
     private static int runSystem(String kernelPath, String biosPath, String dtbPath, String initrdPath,
-                                String append, long memMB, long maxSteps, PrintStream out, PrintStream err) throws IOException {
+                                String append, long memMB, long maxSteps, PrintStream out, PrintStream err,
+                                boolean safeMemory) throws IOException {
         long memSize = memMB * 1024 * 1024;
-        Memory memory = new Memory();
+        Memory memory = Memory.create(!safeMemory);
         long ramBase = 0x80000000L;
         memory.mapRegion(ramBase, memSize);
 

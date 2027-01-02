@@ -55,7 +55,7 @@ class PowerPc64CpuTest {
         words.add(addi(3, 0, 37));
         words.add(sc());
 
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x1000);
         memory.mapRegion(STACK, 0x10000);
         for (int i = 0; i < words.size(); i++) {

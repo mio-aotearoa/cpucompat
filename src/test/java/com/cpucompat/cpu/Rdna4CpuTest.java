@@ -79,7 +79,7 @@ class Rdna4CpuTest {
     }
 
     private static Rdna4Cpu run(List<Integer> code) {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(CODE, 0x10000);
         memory.mapRegion(STACK, 0x10000);
         long address = CODE;

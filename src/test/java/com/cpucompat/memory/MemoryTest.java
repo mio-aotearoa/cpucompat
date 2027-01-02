@@ -43,10 +43,11 @@ class MemoryTest {
     /** Windows must only change the speed: gaps, page borders and code pages behave the same. */
     @Test
     void windowsDoNotChangeResults() {
+        for (boolean trusted : new boolean[] {false, true}) {
         for (int seed = 0; seed < 20; seed++) {
             Random random = new Random(seed);
-            Memory plain = new Memory();
-            Memory fast = new Memory();
+            Memory plain = Memory.create(trusted);
+            Memory fast = Memory.create(trusted);
             long[] bases = {IMAGE, MAPPINGS, STACK};
             for (int step = 0; step < 20_000; step++) {
                 // Add the windows while pages are in use, so that existing pages move.
@@ -72,12 +73,15 @@ class MemoryTest {
                     assertEquals(plain.codeGeneration(), fast.codeGeneration());
                 }
             }
+            plain.close();
+            fast.close();
+        }
         }
     }
 
     @Test
     void writesToCodeInWindowChangeTheCodeVersion() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(IMAGE, 2 * PAGE);
         memory.optimizeImage(IMAGE, IMAGE + 2 * PAGE, 0);
         memory.write32(IMAGE, 1);
@@ -90,7 +94,7 @@ class MemoryTest {
 
     @Test
     void reservedButUnmappedPagesFault() {
-        Memory memory = new Memory();
+        Memory memory = Memory.create();
         memory.mapRegion(IMAGE, PAGE);
         memory.optimizeImage(IMAGE, IMAGE + PAGE, 4 * PAGE);
         assertThrows(MemoryFault.class, () -> memory.read8(IMAGE + PAGE));

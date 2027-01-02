@@ -47,6 +47,12 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
             stability = OptionStability.STABLE)
     public static final OptionKey<Boolean> Trace = new OptionKey<>(false);
 
+    @Option(name = "SafeMemory",
+            help = "Use managed Java arrays for guest memory instead of off-heap native memory.",
+            category = OptionCategory.USER,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<Boolean> SafeMemory = new OptionKey<>(false);
+
     @Option(name = "GuestEnv",
             help = "Base64-encoded NUL-separated guest environment entries (internal).",
             category = OptionCategory.INTERNAL,
@@ -96,6 +102,11 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
     @Override
     protected CpuContext createContext(Env env) {
         return new CpuContext(this, env);
+    }
+
+    @Override
+    protected void disposeContext(CpuContext context) {
+        context.close();
     }
 
     @Override
