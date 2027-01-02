@@ -97,6 +97,28 @@ public final class Memory {
         java.util.Arrays.fill(cachedExecPageNumbers, Long.MIN_VALUE);
     }
 
+    /**
+     * Clears all guest state so that the same memory object can run the program again.
+     * The fast storage windows stay allocated; their mapped pages are zeroed.
+     */
+    public void reset() {
+        for (Page page : pages.values()) {
+            java.util.Arrays.fill(page.data, page.offset, page.offset + PAGE_SIZE, (byte) 0);
+        }
+        pages.clear();
+        executablePageVersions.clear();
+        java.util.Arrays.fill(readCache, null);
+        java.util.Arrays.fill(writeCache, null);
+        java.util.Arrays.fill(cachedExecPageNumbers, Long.MIN_VALUE);
+        java.util.Arrays.fill(cachedExecVersions, 0L);
+        codeGeneration = 0;
+        for (Window window : new Window[] {imageWindow, stackWindow, mmapWindow}) {
+            if (window.size > 0) {
+                java.util.Arrays.fill(window.access, (byte) 0);
+            }
+        }
+    }
+
     public static long alignDown(long value) {
         return value & ~PAGE_MASK;
     }
@@ -172,8 +194,15 @@ public final class Memory {
             return NO_WINDOW;
         }
         for (Window other : new Window[] {imageWindow, stackWindow, mmapWindow}) {
-            if (other.size > 0 && first < other.base + other.size && other.base < first + size) {
-                return NO_WINDOW;
+            if (other.size > 0) {
+                if (other.base == first && other.size == size) {
+                    java.util.Arrays.fill(readCache, null);
+                    java.util.Arrays.fill(writeCache, null);
+                    return other; // reuse the window of an earlier run of the same program
+                }
+                if (first < other.base + other.size && other.base < first + size) {
+                    return NO_WINDOW;
+                }
             }
         }
         Window window = new Window(first, size);

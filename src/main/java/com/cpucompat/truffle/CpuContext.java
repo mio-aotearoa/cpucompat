@@ -41,68 +41,56 @@ public final class CpuContext {
 
     private final CpuLanguage language;
     private final TruffleLanguage.Env env;
+    /** Prepared guest state of the last program, reused for warm-up runs. */
+    private Machine machine;
 
     CpuContext(CpuLanguage language, TruffleLanguage.Env env) {
         this.language = language;
         this.env = env;
     }
 
+    /** Guest memory, CPU and system calls that can be reset for another run. */
+    private static final class Machine {
+        final byte[] image;
+        final Memory memory;
+        final SyscallHandler syscalls;
+        final AbstractCpu cpu;
+
+        Machine(byte[] image, Memory memory, SyscallHandler syscalls, AbstractCpu cpu) {
+            this.image = image;
+            this.memory = memory;
+            this.syscalls = syscalls;
+            this.cpu = cpu;
+        }
+
+        boolean sameImage(byte[] other) {
+            return image == other || java.util.Arrays.equals(image, other);
+        }
+    }
+
     @TruffleBoundary
     public int runProgram(byte[] image) {
+        Machine reused = machine;
+        if (reused != null && reused.cpu.supportsRegions() && reused.sameImage(image)) {
+            return runAgain(reused, image);
+        }
+        return runFresh(image);
+    }
+
+    private int runFresh(byte[] image) {
         Memory memory = new Memory();
-        LoadedElf elf;
-        if (RawImageLoader.isX86_16(image)) {
-            long entry = RawImageLoader.loadX86_16(image, memory);
-            elf = new LoadedElf(Arch.X86_16, entry, 0, 0, RawImageLoader.MEMORY_TOP,
-                    java.util.List.of());
-        } else if (RawImageLoader.isRdna4(image)) {
-            RawImageLoader.RawImage loaded = RawImageLoader.loadRdna4(image, memory);
-            elf = new LoadedElf(Arch.RDNA4, loaded.entry(), 0, loaded.loadAddress(),
-                    loaded.loadAddress() + loaded.size(), java.util.List.of());
-        } else if (RawImageLoader.isFds(image)) {
-            RawImageLoader.RawImage loaded = RawImageLoader.loadFds(image, memory);
-            elf = new LoadedElf(Arch.FDS, loaded.entry(), 0, loaded.loadAddress(),
-                    loaded.loadAddress() + loaded.size(), java.util.List.of());
-        } else if (MachOLoader.isMachO(image)) {
-            elf = MachOLoader.load(image, memory);
-        } else {
-            elf = ElfLoader.load(image, memory);
-        }
-        for (LoadedElf.Segment segment : elf.segments()) {
-            if ((segment.flags() & 1) != 0) {
-                memory.markExecutable(segment.address(), segment.memorySize());
-            }
-        }
+        LoadedElf elf = load(image, memory);
 
         OptionValues options = env.getOptions();
         long maxSteps = options.get(CpuLanguage.MaxSteps);
         boolean trace = options.get(CpuLanguage.Trace);
-
-        int addressBits = elf.arch().addressBits();
-        long stackTop = SyscallHandler.stackTop(addressBits);
-        if (elf.arch() != Arch.X86_16 && elf.arch() != Arch.FDS) {
-            memory.mapRegion(stackTop - SyscallHandler.STACK_SIZE, SyscallHandler.STACK_SIZE);
-            memory.optimizeStack(stackTop - SyscallHandler.STACK_SIZE, stackTop);
-        }
-        long imageStart = Long.MAX_VALUE;
-        for (LoadedElf.Segment segment : elf.segments()) {
-            imageStart = Math.min(imageStart, segment.address());
-        }
-        if (imageStart < elf.imageEnd()) {
-            memory.optimizeImage(imageStart, elf.imageEnd(), HEAP_RESERVE);
-        }
-        String encodedEnv = options.get(CpuLanguage.GuestEnv);
-        String[] environment = encodedEnv == null || encodedEnv.isEmpty()
-                ? new String[0]
-                : new String(Base64.getDecoder().decode(encodedEnv), StandardCharsets.UTF_8).split("\u0000");
-        long stackPointer = elf.arch() == Arch.FDS ? 0 : buildInitialStack(memory, stackTop, elf.entry(), addressBits,
-                elf.arch().littleEndian(), environment);
+        long stackPointer = prepareProcess(memory, elf, options.get(CpuLanguage.GuestEnv));
 
         // RDNA 4 system call registers hold 32 bits; FDS has a fixed 16-bit memory map.
         int syscallBits = switch (elf.arch()) {
             case RDNA4 -> 32;
             case FDS -> 16;
-            default -> addressBits;
+            default -> elf.arch().addressBits();
         };
         SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
                 env.err(), trace, syscallBits, elf.darwin());
@@ -128,7 +116,76 @@ public final class CpuContext {
             cpu.setRegions(new Regions(language, cpu, memory, options.get(CpuLanguage.RegionThreshold),
                     !canCompile()));
         }
+        if (cpu.supportsRegions()) {
+            machine = new Machine(image, memory, syscalls, cpu);
+        }
+        return runCpu(cpu, elf, maxSteps);
+    }
 
+    /** Clears the guest state of the previous run and runs the same program again. */
+    private int runAgain(Machine reused, byte[] image) {
+        Memory memory = reused.memory;
+        memory.reset();
+        LoadedElf elf = load(image, memory);
+        OptionValues options = env.getOptions();
+        long maxSteps = options.get(CpuLanguage.MaxSteps);
+        long stackPointer = prepareProcess(memory, elf, options.get(CpuLanguage.GuestEnv));
+        reused.syscalls.reset();
+        reused.cpu.init(elf.entry(), stackPointer);
+        return runCpu(reused.cpu, elf, maxSteps);
+    }
+
+    /** Loads the image into guest memory and marks its executable segments. */
+    private static LoadedElf load(byte[] image, Memory memory) {
+        LoadedElf elf;
+        if (RawImageLoader.isX86_16(image)) {
+            long entry = RawImageLoader.loadX86_16(image, memory);
+            elf = new LoadedElf(Arch.X86_16, entry, 0, 0, RawImageLoader.MEMORY_TOP,
+                    java.util.List.of());
+        } else if (RawImageLoader.isRdna4(image)) {
+            RawImageLoader.RawImage loaded = RawImageLoader.loadRdna4(image, memory);
+            elf = new LoadedElf(Arch.RDNA4, loaded.entry(), 0, loaded.loadAddress(),
+                    loaded.loadAddress() + loaded.size(), java.util.List.of());
+        } else if (RawImageLoader.isFds(image)) {
+            RawImageLoader.RawImage loaded = RawImageLoader.loadFds(image, memory);
+            elf = new LoadedElf(Arch.FDS, loaded.entry(), 0, loaded.loadAddress(),
+                    loaded.loadAddress() + loaded.size(), java.util.List.of());
+        } else if (MachOLoader.isMachO(image)) {
+            elf = MachOLoader.load(image, memory);
+        } else {
+            elf = ElfLoader.load(image, memory);
+        }
+        for (LoadedElf.Segment segment : elf.segments()) {
+            if ((segment.flags() & 1) != 0) {
+                memory.markExecutable(segment.address(), segment.memorySize());
+            }
+        }
+        return elf;
+    }
+
+    /** Maps the stack, optimizes memory storage and builds the initial stack. */
+    private long prepareProcess(Memory memory, LoadedElf elf, String encodedEnv) {
+        int addressBits = elf.arch().addressBits();
+        long stackTop = SyscallHandler.stackTop(addressBits);
+        if (elf.arch() != Arch.X86_16 && elf.arch() != Arch.FDS) {
+            memory.mapRegion(stackTop - SyscallHandler.STACK_SIZE, SyscallHandler.STACK_SIZE);
+            memory.optimizeStack(stackTop - SyscallHandler.STACK_SIZE, stackTop);
+        }
+        long imageStart = Long.MAX_VALUE;
+        for (LoadedElf.Segment segment : elf.segments()) {
+            imageStart = Math.min(imageStart, segment.address());
+        }
+        if (imageStart < elf.imageEnd()) {
+            memory.optimizeImage(imageStart, elf.imageEnd(), HEAP_RESERVE);
+        }
+        String[] environment = encodedEnv == null || encodedEnv.isEmpty()
+                ? new String[0]
+                : new String(Base64.getDecoder().decode(encodedEnv), StandardCharsets.UTF_8).split("\u0000");
+        return elf.arch() == Arch.FDS ? 0 : buildInitialStack(memory, stackTop, elf.entry(), addressBits,
+                elf.arch().littleEndian(), environment);
+    }
+
+    private int runCpu(AbstractCpu cpu, LoadedElf elf, long maxSteps) {
         try {
             long steps = cpu.run(maxSteps);
             if (steps < 0) {

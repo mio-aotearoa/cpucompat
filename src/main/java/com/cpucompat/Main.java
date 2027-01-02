@@ -57,189 +57,281 @@ public final class Main {
     }
 
     static int run(String[] args, PrintStream out, PrintStream err) {
-        long maxSteps = 100_000_000L;
-        boolean trace = false;
-        boolean allowLlvm = false;
-        String path = null;
-        String argv0 = null;
-        Map<String, String> guestEnvironment = new LinkedHashMap<>();
-        List<String> guestArguments = new ArrayList<>();
-
-        for (int i = 0; i < args.length; i++) {
-            String argument = args[i];
-            if (path == null) {
-                if (argument.equals("-h") || argument.equals("--help") || argument.equals("-help")) {
-                    out.print(USAGE);
-                    return 0;
-                }
-                if (argument.equals("--version") || argument.equals("-version")) {
-                    out.println("cpucompat 0.1.0");
-                    return 0;
-                }
-                if (argument.equals("--allow-llvm")) {
-                    allowLlvm = true;
-                    continue;
-                }
-                if (argument.equals("--trace") || argument.equals("-strace")) {
-                    trace = true;
-                    continue;
-                }
-                if (argument.equals("-0")) {
-                    if (i + 1 >= args.length) {
-                        err.println("cpucompat: -0 needs an argument");
-                        return 2;
-                    }
-                    argv0 = args[++i];
-                    continue;
-                }
-                if (argument.equals("-E")) {
-                    if (i + 1 >= args.length) {
-                        err.println("cpucompat: -E needs VAR=VALUE");
-                        return 2;
-                    }
-                    String entry = args[++i];
-                    int equals = entry.indexOf('=');
-                    if (equals < 0) {
-                        guestEnvironment.put(entry, "");
-                    } else {
-                        guestEnvironment.put(entry.substring(0, equals), entry.substring(equals + 1));
-                    }
-                    continue;
-                }
-                if (argument.equals("-U")) {
-                    if (i + 1 >= args.length) {
-                        err.println("cpucompat: -U needs VAR");
-                        return 2;
-                    }
-                    guestEnvironment.remove(args[++i]);
-                    continue;
-                }
-                if (argument.equals("-L") || argument.equals("-cpu") || argument.equals("-d")
-                        || argument.equals("-D") || argument.equals("-B") || argument.equals("-R")
-                        || argument.equals("-p") || argument.equals("-g") || argument.equals("-G")) {
-                    if (i + 1 >= args.length) {
-                        err.println("cpucompat: " + argument + " needs an argument");
-                        return 2;
-                    }
-                    i++;
-                    continue;
-                }
-                if (argument.equals("-singlestep") || argument.equals("-one-insn-per-tb")) {
-                    continue;
-                }
-                if (argument.equals("--max-steps")) {
-                    if (i + 1 >= args.length) {
-                        err.println("cpucompat: --max-steps needs a number");
-                        return 2;
-                    }
-                    try {
-                        maxSteps = Long.parseLong(args[++i]);
-                    } catch (NumberFormatException e) {
-                        err.println("cpucompat: invalid step limit: " + args[i]);
-                        return 2;
-                    }
-                    if (maxSteps < 0) {
-                        err.println("cpucompat: step limit must be zero or positive");
-                        return 2;
-                    }
-                    continue;
-                }
-                if (argument.equals("--")) {
-                    if (i + 1 >= args.length) {
-                        err.print(USAGE);
-                        return 2;
-                    }
-                    path = args[++i];
-                    guestArguments.add(path);
-                    for (i++; i < args.length; i++) {
-                        guestArguments.add(args[i]);
-                    }
-                    break;
-                }
-                if (argument.startsWith("-")) {
-                    err.println("cpucompat: unknown option: " + argument);
-                    err.print(USAGE);
-                    return 2;
-                }
-                path = argument;
-                guestArguments.add(path);
-            } else {
-                guestArguments.add(argument);
-            }
-        }
-        if (path == null) {
-            err.print(USAGE);
-            return 2;
-        }
-        if (argv0 != null && !guestArguments.isEmpty()) {
-            guestArguments.set(0, argv0);
-        }
-        StringBuilder envText = new StringBuilder();
-        for (Map.Entry<String, String> entry : guestEnvironment.entrySet()) {
-            if (envText.length() > 0) {
-                envText.append('\0');
-            }
-            envText.append(entry.getKey()).append('=').append(entry.getValue());
-        }
-        String encodedEnv = envText.length() == 0 ? ""
-                : Base64.getEncoder().encodeToString(envText.toString().getBytes(StandardCharsets.UTF_8));
-        File file = new File(path);
-        if (!file.isFile()) {
-            err.println("cpucompat: cannot open " + path);
-            return 2;
-        }
-
+        Session session;
         try {
-            EmbeddedRunner.Kind kind = EmbeddedRunner.detect(file);
-            if (kind == EmbeddedRunner.Kind.WASM) {
-                return EmbeddedRunner.runWasm(file, guestArguments.toArray(String[]::new), out, err);
-            }
-            if (kind == EmbeddedRunner.Kind.LLVM) {
-                if (!allowLlvm) {
-                    err.println("cpucompat: trusted LLVM bitcode requires --allow-llvm (full host access)");
-                    return 2;
-                }
-                return EmbeddedRunner.runLlvm(file, guestArguments.toArray(String[]::new), out, err);
-            }
-        } catch (PolyglotException e) {
-            if (e.isExit()) {
-                return e.getExitStatus();
-            }
-            err.println("cpucompat: " + e.getMessage());
-            return 2;
+            session = Session.open(args, out, err);
+        } catch (ExitSignal exit) {
+            return exit.code;
         } catch (IOException e) {
             err.println("cpucompat: " + e.getMessage());
             return 2;
         }
+        try (session) {
+            return session.run();
+        }
+    }
 
-        try (Context context = Context.newBuilder(CpuLanguage.ID)
-                .in(System.in)
-                .out(out)
-                .err(err)
-                .allowAllAccess(false)
-                .option("engine.WarnInterpreterOnly", "false")
-                .option("cpucompat.MaxSteps", Long.toString(maxSteps))
-                .option("cpucompat.Trace", Boolean.toString(trace))
-                .option("cpucompat.GuestEnv", encodedEnv)
-                .arguments(CpuLanguage.ID, guestArguments.toArray(String[]::new))
-                .build()) {
-            Source source = Source.newBuilder(CpuLanguage.ID, file)
-                    .mimeType(CpuLanguage.MIME_TYPE)
-                    .build();
-            Value result = context.eval(source);
-            int code = result.isNumber() ? result.asInt() : 0;
-            out.flush();
-            err.flush();
-            return code;
-        } catch (PolyglotException e) {
-            if (e.isExit()) {
-                return e.getExitStatus();
-            }
-            err.println("cpucompat: " + e.getMessage());
-            return 2;
+    /**
+     * Runs a guest several times in one Truffle context so that warm-up runs can compile
+     * the guest code for the measured runs.
+     */
+    static int runBenchmark(String[] args, int warmup, int runs, PrintStream out, PrintStream err) {
+        Session session;
+        try {
+            session = Session.open(args, out, err);
+        } catch (ExitSignal exit) {
+            return exit.code;
         } catch (IOException e) {
             err.println("cpucompat: " + e.getMessage());
             return 2;
+        }
+        try (session) {
+            for (int i = 0; i < warmup + runs; i++) {
+                long start = System.nanoTime();
+                int code = session.run();
+                long elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
+                if (code != 0) {
+                    return code;
+                }
+                String phase = i < warmup ? "warmup" : "measured";
+                err.printf("benchmark phase=%s iteration=%d elapsed_ms=%d%n",
+                        phase, i < warmup ? i + 1 : i - warmup + 1, elapsedMillis);
+            }
+            return 0;
+        }
+    }
+
+    private static final class ExitSignal extends Exception {
+        final int code;
+
+        ExitSignal(int code) {
+            super(null, null, false, false);
+            this.code = code;
+        }
+    }
+
+    private static final class Options {
+        long maxSteps = 100_000_000L;
+        boolean trace;
+        boolean allowLlvm;
+        String path;
+        String encodedEnv = "";
+        String[] guestArguments;
+    }
+
+    /** One guest execution environment that can run its program more than once. */
+    private static final class Session implements AutoCloseable {
+        private final EmbeddedRunner.Kind kind;
+        private final PrintStream out;
+        private final PrintStream err;
+        private final Context context;
+        private final Source source;
+
+        private Session(Options options, EmbeddedRunner.Kind kind, File file,
+                        PrintStream out, PrintStream err) throws IOException {
+            this.kind = kind;
+            this.out = out;
+            this.err = err;
+            // Build the source first, so a read error cannot leak a context.
+            source = switch (kind) {
+                case WASM -> EmbeddedRunner.wasmSource(file);
+                case LLVM -> EmbeddedRunner.llvmSource(file);
+                default -> Source.newBuilder(CpuLanguage.ID, file)
+                        .mimeType(CpuLanguage.MIME_TYPE)
+                        .build();
+            };
+            context = switch (kind) {
+                case WASM -> EmbeddedRunner.newWasmContext(options.guestArguments, out, err);
+                case LLVM -> EmbeddedRunner.newLlvmContext(options.guestArguments, out, err);
+                default -> Context.newBuilder(CpuLanguage.ID)
+                        .in(System.in)
+                        .out(out)
+                        .err(err)
+                        .allowAllAccess(false)
+                        .option("engine.WarnInterpreterOnly", "false")
+                        .option("cpucompat.MaxSteps", Long.toString(options.maxSteps))
+                        .option("cpucompat.Trace", Boolean.toString(options.trace))
+                        .option("cpucompat.GuestEnv", options.encodedEnv)
+                        .arguments(CpuLanguage.ID, options.guestArguments)
+                        .build();
+            };
+        }
+
+        private static Session open(String[] args, PrintStream out, PrintStream err)
+                throws ExitSignal, IOException {
+            Options options = parse(args, out, err);
+            File file = new File(options.path);
+            if (!file.isFile()) {
+                err.println("cpucompat: cannot open " + options.path);
+                throw new ExitSignal(2);
+            }
+            EmbeddedRunner.Kind kind = EmbeddedRunner.detect(file);
+            if (kind == EmbeddedRunner.Kind.LLVM && !options.allowLlvm) {
+                err.println("cpucompat: trusted LLVM bitcode requires --allow-llvm (full host access)");
+                throw new ExitSignal(2);
+            }
+            return new Session(options, kind, file, out, err);
+        }
+
+        private static Options parse(String[] args, PrintStream out, PrintStream err) throws ExitSignal {
+            Options options = new Options();
+            boolean trace = false;
+            boolean allowLlvm = false;
+            String path = null;
+            String argv0 = null;
+            Map<String, String> guestEnvironment = new LinkedHashMap<>();
+            List<String> guestArguments = new ArrayList<>();
+
+            for (int i = 0; i < args.length; i++) {
+                String argument = args[i];
+                if (path == null) {
+                    if (argument.equals("-h") || argument.equals("--help") || argument.equals("-help")) {
+                        out.print(USAGE);
+                        throw new ExitSignal(0);
+                    }
+                    if (argument.equals("--version") || argument.equals("-version")) {
+                        out.println("cpucompat 0.1.0");
+                        throw new ExitSignal(0);
+                    }
+                    if (argument.equals("--allow-llvm")) {
+                        allowLlvm = true;
+                        continue;
+                    }
+                    if (argument.equals("--trace") || argument.equals("-strace")) {
+                        trace = true;
+                        continue;
+                    }
+                    if (argument.equals("-0")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: -0 needs an argument");
+                            throw new ExitSignal(2);
+                        }
+                        argv0 = args[++i];
+                        continue;
+                    }
+                    if (argument.equals("-E")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: -E needs VAR=VALUE");
+                            throw new ExitSignal(2);
+                        }
+                        String entry = args[++i];
+                        int equals = entry.indexOf('=');
+                        if (equals < 0) {
+                            guestEnvironment.put(entry, "");
+                        } else {
+                            guestEnvironment.put(entry.substring(0, equals), entry.substring(equals + 1));
+                        }
+                        continue;
+                    }
+                    if (argument.equals("-U")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: -U needs VAR");
+                            throw new ExitSignal(2);
+                        }
+                        guestEnvironment.remove(args[++i]);
+                        continue;
+                    }
+                    if (argument.equals("-L") || argument.equals("-cpu") || argument.equals("-d")
+                            || argument.equals("-D") || argument.equals("-B") || argument.equals("-R")
+                            || argument.equals("-p") || argument.equals("-g") || argument.equals("-G")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: " + argument + " needs an argument");
+                            throw new ExitSignal(2);
+                        }
+                        i++;
+                        continue;
+                    }
+                    if (argument.equals("-singlestep") || argument.equals("-one-insn-per-tb")) {
+                        continue;
+                    }
+                    if (argument.equals("--max-steps")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: --max-steps needs a number");
+                            throw new ExitSignal(2);
+                        }
+                        try {
+                            options.maxSteps = Long.parseLong(args[++i]);
+                        } catch (NumberFormatException e) {
+                            err.println("cpucompat: invalid step limit: " + args[i]);
+                            throw new ExitSignal(2);
+                        }
+                        if (options.maxSteps < 0) {
+                            err.println("cpucompat: step limit must be zero or positive");
+                            throw new ExitSignal(2);
+                        }
+                        continue;
+                    }
+                    if (argument.equals("--")) {
+                        if (i + 1 >= args.length) {
+                            err.print(USAGE);
+                            throw new ExitSignal(2);
+                        }
+                        path = args[++i];
+                        guestArguments.add(path);
+                        for (i++; i < args.length; i++) {
+                            guestArguments.add(args[i]);
+                        }
+                        break;
+                    }
+                    if (argument.startsWith("-")) {
+                        err.println("cpucompat: unknown option: " + argument);
+                        err.print(USAGE);
+                        throw new ExitSignal(2);
+                    }
+                    path = argument;
+                    guestArguments.add(path);
+                } else {
+                    guestArguments.add(argument);
+                }
+            }
+            if (path == null) {
+                err.print(USAGE);
+                throw new ExitSignal(2);
+            }
+            if (argv0 != null && !guestArguments.isEmpty()) {
+                guestArguments.set(0, argv0);
+            }
+            StringBuilder envText = new StringBuilder();
+            for (Map.Entry<String, String> entry : guestEnvironment.entrySet()) {
+                if (envText.length() > 0) {
+                    envText.append('\0');
+                }
+                envText.append(entry.getKey()).append('=').append(entry.getValue());
+            }
+            options.trace = trace;
+            options.allowLlvm = allowLlvm;
+            options.path = path;
+            options.guestArguments = guestArguments.toArray(String[]::new);
+            options.encodedEnv = envText.length() == 0 ? ""
+                    : Base64.getEncoder().encodeToString(envText.toString().getBytes(StandardCharsets.UTF_8));
+            return options;
+        }
+
+        private int run() {
+            try {
+                return switch (kind) {
+                    case WASM -> EmbeddedRunner.executeWasm(context, source, out, err);
+                    case LLVM -> EmbeddedRunner.executeLlvm(context, source, out, err);
+                    default -> {
+                        Value result = context.eval(source);
+                        int code = result.isNumber() ? result.asInt() : 0;
+                        out.flush();
+                        err.flush();
+                        yield code;
+                    }
+                };
+            } catch (PolyglotException e) {
+                if (e.isExit()) {
+                    return e.getExitStatus();
+                }
+                err.println("cpucompat: " + e.getMessage());
+                return 2;
+            }
+        }
+
+        @Override
+        public void close() {
+            context.close();
         }
     }
 }

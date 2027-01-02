@@ -5,6 +5,7 @@
 set -euo pipefail
 
 ZIG=${ZIG:-zig}
+JAVA=${JAVA:-java}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
 ARCHS=${ARCHS-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
@@ -41,10 +42,18 @@ fi
 if [ -n "${CPUCOMPAT:-}" ]; then
     read -r -a CPUCOMPAT_CMD <<< "$CPUCOMPAT"
 elif [ -f "$ROOT/target/cpucompat-0.1.0.jar" ]; then
-    CPUCOMPAT_CMD=(java -jar "$ROOT/target/cpucompat-0.1.0.jar")
+    CPUCOMPAT_CMD=("$JAVA" -jar "$ROOT/target/cpucompat-0.1.0.jar")
 else
     CPUCOMPAT_CMD=(cpucompat)
 fi
+# BenchmarkMain can warm up the compiled guest code in one JVM when CPUCOMPAT is a jar.
+BENCHMAIN_CMD=()
+for ((i = 0; i < ${#CPUCOMPAT_CMD[@]}; i++)); do
+    if [ "${CPUCOMPAT_CMD[$i]}" = "-jar" ] && [ $((i + 1)) -lt ${#CPUCOMPAT_CMD[@]} ]; then
+        BENCHMAIN_CMD=("${CPUCOMPAT_CMD[@]:0:$i}" -cp "${CPUCOMPAT_CMD[$((i + 1))]}" com.cpucompat.BenchmarkMain)
+        break
+    fi
+done
 
 compile_bench() {
     local arch=$1
@@ -169,6 +178,50 @@ run_timed() {
         "$label" "$median" "$min" "$max" "$runs" "$expected"
 }
 
+run_cpucompat() {
+    local label=$1
+    local binary=$2
+    local warmups=${BENCH_WARMUP:-2}
+    local runs=${BENCH_RUNS:-5}
+    local code out checksum line candidate
+    local -a timings=() checksums=()
+    out=$("${BENCHMAIN_CMD[@]}" --warmup "$warmups" --runs "$runs" --max-steps 0 "$binary" 2>&1) && code=0 || code=$?
+    if [ "$code" -ne 0 ]; then
+        printf '%-28s benchmark failed exit=%d\n' "$label" "$code"
+        return 1
+    fi
+    while IFS= read -r line; do
+        if [[ $line =~ benchmark\ phase=measured\ iteration=[0-9]+\ elapsed_ms=([0-9]+) ]]; then
+            timings+=("${BASH_REMATCH[1]}")
+        elif [[ $line =~ (bench\ checksum=[0-9]+\ 0x[0-9a-f]+|crcfinal[[:space:]]*:[[:space:]]*0x[0-9a-f]+) ]]; then
+            checksums+=("${BASH_REMATCH[1]}")
+        fi
+    done <<< "$out"
+    if [ "${#timings[@]}" -ne "$runs" ]; then
+        printf '%-28s expected %d measured runs, got %d\n' "$label" "$runs" "${#timings[@]}"
+        return 1
+    fi
+    if [ "${#checksums[@]}" -ne $((warmups + runs)) ]; then
+        printf '%-28s expected %d benchmark checksums, got %d\n' \
+            "$label" "$((warmups + runs))" "${#checksums[@]}"
+        return 1
+    fi
+    checksum=${checksums[0]}
+    for candidate in "${checksums[@]:1}"; do
+        if [ "$candidate" != "$checksum" ]; then
+            printf '%-28s checksum changed: %s != %s\n' "$label" "$checksum" "$candidate"
+            return 1
+        fi
+    done
+    local sorted median min max
+    sorted=$(printf '%s\n' "${timings[@]}" | sort -n)
+    median=$(printf '%s\n' "$sorted" | sed -n "$(( (runs + 1) / 2 ))p")
+    min=$(printf '%s\n' "$sorted" | head -1)
+    max=$(printf '%s\n' "$sorted" | tail -1)
+    printf '%-28s median=%4d ms  min=%4d max=%4d runs=%d  %s\n' \
+        "$label" "$median" "$min" "$max" "$runs" "$checksum"
+}
+
 make_initramfs() {
     local elf=$1
     local image=$2
@@ -185,7 +238,11 @@ for arch in $ARCHS; do
     elf=$(compile_bench "$arch")
 
     if [ -n "${BENCH_CPUCOMPAT:-1}" ] && [ "${BENCH_CPUCOMPAT:-1}" != 0 ]; then
-        run_timed "cpucompat" "${CPUCOMPAT_CMD[@]}" "$elf"
+        if [ "${#BENCHMAIN_CMD[@]}" -gt 0 ]; then
+            run_cpucompat "cpucompat" "$elf"
+        else
+            run_timed "cpucompat" "${CPUCOMPAT_CMD[@]}" "$elf"
+        fi
     fi
 
     qemu=$(qemu_user_for "$arch")
@@ -235,7 +292,11 @@ done
 
 if [ "$run_rosetta" = 1 ]; then
     if [ "${BENCH_CPUCOMPAT:-1}" != 0 ]; then
-        run_timed "cpucompat (Darwin)" "${CPUCOMPAT_CMD[@]}" "$rosetta"
+        if [ "${#BENCHMAIN_CMD[@]}" -gt 0 ]; then
+            run_cpucompat "cpucompat (Darwin)" "$rosetta"
+        else
+            run_timed "cpucompat (Darwin)" "${CPUCOMPAT_CMD[@]}" "$rosetta"
+        fi
     fi
     run_timed "Rosetta 2 (x86-64)" arch -x86_64 "$rosetta"
 fi

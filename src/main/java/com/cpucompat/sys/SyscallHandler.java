@@ -46,9 +46,10 @@ public final class SyscallHandler {
     private final OutputStream err;
     private final PrintStream traceOut;
     private final boolean trace;
-    private long brkStart;
+    private final long brkStart;
     private long brkCurrent;
     private long mmapNext;
+    private final long mmapStart;
     private final int addressBits;
     private final boolean darwin;
     private boolean halted;
@@ -76,7 +77,16 @@ public final class SyscallHandler {
         this.traceOut = trace ? new PrintStream(this.err, true) : null;
         this.addressBits = addressBits;
         this.darwin = darwin;
-        this.mmapNext = addressBits == 32 ? MMAP_BASE_32 : MMAP_BASE;
+        this.mmapStart = addressBits == 32 ? MMAP_BASE_32 : MMAP_BASE;
+        this.mmapNext = mmapStart;
+    }
+
+    /** Restores the initial process state so that the same handler can run again. */
+    public void reset() {
+        brkCurrent = brkStart;
+        mmapNext = mmapStart;
+        halted = false;
+        exitCode = 0;
     }
 
     public static long stackTop() {

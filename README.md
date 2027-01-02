@@ -444,8 +444,12 @@ Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 `BENCH_ITERATIONS` controls the CoreMark iteration count and defaults to 2000.
 CoreMark's official reporting rules require a run of at least ten seconds.
 
-The shell benchmark starts a new JVM for each warm-up and measured run. To warm
-Truffle and Graal in one JVM, build the shaded jar and use `BenchmarkMain`:
+The shell benchmark uses `JAVA` (default `java`) and runs `cpucompat` through
+`BenchmarkMain` when the launcher is `java -jar` or the built jar exists. Set
+`JAVA=/path/to/graalvm/bin/java` to use a GraalVM JDK. Other launchers still
+start a new process for each run.
+
+`BenchmarkMain` runs all warm-up and measured executions in one Truffle context:
 
 ```sh
 nix build .#default -o target/cpucompat-result
@@ -454,9 +458,10 @@ java -cp target/cpucompat-result/share/java/cpucompat.jar \
   target/bench/bench-rosetta-2000
 ```
 
-`BenchmarkMain` prints a timing for every warm-up and measured execution. The
-measured timings include guest startup and context creation after the JVM has
-already warmed the Truffle execution paths.
+`BenchmarkMain` prints a timing for every warm-up and measured execution. Each
+run resets the guest memory, CPU and system calls, and reuses the recorded and
+compiled regions, so the measured runs use the code warmed up by earlier runs.
+GraalWasm modules and Sulong bitcode also run in one context, so their compiled code is reused too.
 
 `scripts/benchmark-report.py` builds CoreMark, runs every ELF architecture with
 `BenchmarkMain`, and compares x86-64 Mach-O execution under Rosetta 2 on Apple
@@ -535,7 +540,9 @@ permissions; other addresses need a page lookup.
 
 Regions are checked against the version of their code pages, so self-modifying
 code works, and the step limit stays exact. System calls always run in the
-interpreter. The option `cpucompat.Regions` is `auto` by default, which uses regions
+interpreter. Running the same program again in one context resets the guest
+memory, CPU and system calls and reuses the regions, so warm-up runs keep their
+compiled code. The option `cpucompat.Regions` is `auto` by default, which uses regions
 only if the Truffle runtime can compile. A stock OpenJDK cannot, and uses the
 interpreter loop alone. `false` turns regions off, and `true` also runs them without
 a compiler, which is slow and meant for tests. `cpucompat.RegionThreshold` is the

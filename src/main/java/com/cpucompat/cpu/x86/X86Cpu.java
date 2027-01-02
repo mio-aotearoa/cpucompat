@@ -247,6 +247,7 @@ public final class X86Cpu extends AbstractCpu {
         state.cf = state.pf = state.af = state.zf = state.sf = state.of = state.df = false;
         state.parityResult = 0;
         state.parityValid = true;
+        state.rexPresent = false;
     }
 
     @Override

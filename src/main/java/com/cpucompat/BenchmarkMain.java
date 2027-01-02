@@ -6,7 +6,7 @@ package com.cpucompat;
 import java.util.ArrayList;
 import java.util.List;
 
-/** Runs repeated guest executions in one JVM so Truffle compilation can warm up. */
+/** Runs repeated guest executions in one Truffle context so compiled code warms up. */
 public final class BenchmarkMain {
     private BenchmarkMain() {
     }
@@ -35,14 +35,9 @@ public final class BenchmarkMain {
         command[0] = "--max-steps";
         command[1] = Long.toString(maxSteps);
         for (int i = 0; i < guest.size(); i++) command[i + 2] = guest.get(i);
-        for (int i = 0; i < warmup + runs; i++) {
-            long start = System.nanoTime();
-            int code = Main.run(command, System.out, System.err);
-            long elapsedMillis = (System.nanoTime() - start) / 1_000_000L;
-            if (code != 0) System.exit(code);
-            String phase = i < warmup ? "warmup" : "measured";
-            System.err.printf("benchmark phase=%s iteration=%d elapsed_ms=%d%n",
-                    phase, i < warmup ? i + 1 : i - warmup + 1, elapsedMillis);
+        int code = Main.runBenchmark(command, warmup, runs, System.out, System.err);
+        if (code != 0) {
+            System.exit(code);
         }
     }
 }

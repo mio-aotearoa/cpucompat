@@ -72,9 +72,9 @@ public final class EmbeddedRunner {
         return true;
     }
 
-    public static int runWasm(File file, String[] arguments, PrintStream out, PrintStream err)
-            throws IOException {
-        try (Context context = Context.newBuilder("wasm")
+    /** Builds a GraalWasm context that can execute the same source several times. */
+    public static Context newWasmContext(String[] arguments, PrintStream out, PrintStream err) {
+        return Context.newBuilder("wasm")
                 .in(System.in)
                 .out(out)
                 .err(err)
@@ -82,57 +82,83 @@ public final class EmbeddedRunner {
                 .option("engine.WarnInterpreterOnly", "false")
                 .option("wasm.Builtins", "wasi_snapshot_preview1")
                 .arguments("wasm", arguments)
-                .build()) {
-            Source source = Source.newBuilder("wasm", file)
-                    .mimeType("application/wasm")
-                    .build();
-            Value module = context.eval(source);
-            Value instance = module.newInstance();
-            Value exports = instance.getMember("exports");
-            if (exports == null) {
-                exports = instance;
+                .build();
+    }
+
+    public static Source wasmSource(File file) throws IOException {
+        return Source.newBuilder("wasm", file)
+                .mimeType("application/wasm")
+                .build();
+    }
+
+    public static int executeWasm(Context context, Source source, PrintStream out, PrintStream err) {
+        Value module = context.eval(source);
+        Value instance = module.newInstance();
+        Value exports = instance.getMember("exports");
+        if (exports == null) {
+            exports = instance;
+        }
+        Value entry = exports.getMember("_start");
+        if (entry != null && entry.canExecute()) {
+            entry.execute();
+        } else {
+            entry = exports.getMember("main");
+            if (entry == null || !entry.canExecute()) {
+                err.println("cpucompat: WebAssembly module has no _start or main export");
+                return 2;
             }
-            Value entry = exports.getMember("_start");
-            if (entry != null && entry.canExecute()) {
-                entry.execute();
-            } else {
-                entry = exports.getMember("main");
-                if (entry == null || !entry.canExecute()) {
-                    err.println("cpucompat: WebAssembly module has no _start or main export");
-                    return 2;
-                }
-                Value result = entry.execute();
-                out.flush();
-                err.flush();
-                return result != null && result.isNumber() ? result.asInt() & 0xFF : 0;
-            }
+            Value result = entry.execute();
             out.flush();
             err.flush();
-            return 0;
+            return result != null && result.isNumber() ? result.asInt() & 0xFF : 0;
+        }
+        out.flush();
+        err.flush();
+        return 0;
+    }
+
+    public static int runWasm(File file, String[] arguments, PrintStream out, PrintStream err)
+            throws IOException {
+        try (Context context = newWasmContext(arguments, out, err)) {
+            Source source = wasmSource(file);
+            return executeWasm(context, source, out, err);
         }
     }
 
-    public static int runLlvm(File file, String[] arguments, PrintStream out, PrintStream err)
-            throws IOException {
-        try (Context context = Context.newBuilder("llvm")
+    /** Builds a Sulong context that can execute the same source several times. */
+    public static Context newLlvmContext(String[] arguments, PrintStream out, PrintStream err) {
+        return Context.newBuilder("llvm")
                 .in(System.in)
                 .out(out)
                 .err(err)
                 .allowAllAccess(true)
                 .option("engine.WarnInterpreterOnly", "false")
                 .arguments("llvm", arguments)
-                .build()) {
-            Source source = Source.newBuilder("llvm", file)
-                    .mimeType("application/x-llvm-ir-bitcode")
-                    .build();
-            Value program = context.eval(source);
-            Value result = program;
-            if (program.canExecute()) {
-                result = program.execute();
-            }
-            out.flush();
-            err.flush();
-            return result != null && result.isNumber() ? result.asInt() & 0xFF : 0;
+                .build();
+    }
+
+    public static Source llvmSource(File file) throws IOException {
+        return Source.newBuilder("llvm", file)
+                .mimeType("application/x-llvm-ir-bitcode")
+                .build();
+    }
+
+    public static int executeLlvm(Context context, Source source, PrintStream out, PrintStream err) {
+        Value program = context.eval(source);
+        Value result = program;
+        if (program.canExecute()) {
+            result = program.execute();
+        }
+        out.flush();
+        err.flush();
+        return result != null && result.isNumber() ? result.asInt() & 0xFF : 0;
+    }
+
+    public static int runLlvm(File file, String[] arguments, PrintStream out, PrintStream err)
+            throws IOException {
+        try (Context context = newLlvmContext(arguments, out, err)) {
+            Source source = llvmSource(file);
+            return executeLlvm(context, source, out, err);
         }
     }
 }
