@@ -14,15 +14,18 @@ import com.cpucompat.sys.SyscallHandler;
  *
  * <p>Implemented: ADD, SUB, AND, OR, XOR, NEG, ABS, ADDI, ADDMI, MOVI, L32R,
  * L8UI/L16UI/L16SI/L32I, S8I/S16I/S32I, BEQZ/BNEZ/BLTZ/BGEZ, BEQ/BNE/BLT/BGE/
- * BLTU/BGEU, BEQI/BNEI/BLTI/BGEI, J, CALL0, JX, CALLX0, RET, NOP, SLLI, SRLI,
- * SRAI and SYSCALL. The 16-bit narrow encodings, windowed CALL4/CALL8/CALL12,
+ * BLTU/BGEU, BNONE/BANY/BALL/BNALL, BBC/BBS/BBCI/BBSI, BEQI/BNEI/BLTI/BGEI/
+ * BLTUI/BGEUI, ADDX2/4/8, SUBX2/4/8, EXTUI, J, CALL0, JX, CALLX0, RET, NOP, SLLI,
+ * SRLI, SRAI, the memory and pipeline barriers and SYSCALL. The 16-bit narrow encodings, windowed CALL4/CALL8/CALL12,
  * RETW/ENTRY, floating point, SIMD and MAC16 are not implemented.
  *
  * <p>System calls use the Linux Xtensa register convention: the number is in
- * a2, the first three arguments are in a6, a3 and a4, and the result is
+ * a2, the arguments are in a6, a3, a4, a5, a8 and a9, and the result is
  * returned in a2. CALL0 stores the return address in a0.
  */
 public final class XtensaCpu extends AbstractCpu {
+    private static final int LITBASE = 5;
+
     private final int[] a = new int[16];
     private int litbase;
 
@@ -50,13 +53,11 @@ public final class XtensaCpu extends AbstractCpu {
 
     private static int sxi(long value, int bits) {
         int shift = 32 - bits;
-        return (int) (((value & 0xFFFF_FFFFL) << shift) >> shift);
+        return ((int) value << shift) >> shift;
     }
 
     private void write(int reg, int value) {
-        if (reg != 0) {
-            a[reg] = value;
-        }
+        a[reg] = value;
     }
 
     private void jumpTo(long target) {
@@ -87,9 +88,10 @@ public final class XtensaCpu extends AbstractCpu {
         switch (op0) {
             case 0 -> stepRrr(insn, at, next, op1, op2, r, s, t);
             case 1 -> { // L32R
+                // The offset is extended with ones: literals always precede the code.
                 long base = (at + 3) & ~3L;
-                int offset = (int) ((insn >>> 8) & 0xFFFF);
-                write(t, (int) memory.read32(base + (offset << 2)));
+                int offset = (int) ((insn >>> 8) & 0xFFFF) | 0xFFFF_0000;
+                write(t, (int) memory.read32((base + ((long) offset << 2)) & 0xFFFF_FFFFL));
                 jumpTo(next);
             }
             case 2 -> { // RRI8 format
@@ -139,9 +141,8 @@ public final class XtensaCpu extends AbstractCpu {
                 jumpTo((at & ~3L) + 4 + ((long) sxi(offset, 18) << 2));
             }
             case 6 -> { // branches and J
-                if (n == 0) { // J
-                    int offset = (int) ((insn >>> 6) & 0x3FFFF);
-                    jumpTo((at & ~3L) + 4 + ((long) sxi(offset, 18) << 2));
+                if (n == 0) { // J, 18-bit byte offset
+                    jumpTo(at + 4 + sxi((insn >>> 6) & 0x3FFFF, 18));
                     return;
                 }
                 if (n == 1) { // BEQZ/BNEZ/BLTZ/BGEZ, 12-bit byte offset
@@ -169,8 +170,9 @@ public final class XtensaCpu extends AbstractCpu {
                     };
                 } else {
                     take = switch (m) {
-                        case 0 -> Integer.compareUnsigned(a[s], constant) < 0;
-                        default -> Integer.compareUnsigned(a[s], constant) >= 0;
+                        case 2 -> Integer.compareUnsigned(a[s], constant) < 0;  // BLTUI
+                        case 3 -> Integer.compareUnsigned(a[s], constant) >= 0; // BGEUI
+                        default -> throw unsupported(insn, at); // ENTRY, loops and boolean branches
                     };
                 }
                 jumpTo(take ? target : next);
@@ -184,12 +186,15 @@ public final class XtensaCpu extends AbstractCpu {
                     case 2 -> a[s] < a[t];              // BLT
                     case 3 -> Integer.compareUnsigned(a[s], a[t]) < 0; // BLTU
                     case 4 -> (a[s] & a[t]) == a[t];    // BALL
+                    case 5 -> ((a[s] >>> (a[t] & 31)) & 1) == 0;  // BBC
+                    case 6, 7 -> ((a[s] >>> (((r & 1) << 4) | t)) & 1) == 0;   // BBCI
                     case 8 -> (a[s] & a[t]) != 0;       // BANY
                     case 9 -> a[s] != a[t];             // BNE
                     case 10 -> a[s] >= a[t];            // BGE
                     case 11 -> Integer.compareUnsigned(a[s], a[t]) >= 0; // BGEU
                     case 12 -> (a[s] & a[t]) != a[t];   // BNALL
-                    default -> throw unsupported(insn, at);
+                    case 13 -> ((a[s] >>> (a[t] & 31)) & 1) != 0; // BBS
+                    default -> ((a[s] >>> (((r & 1) << 4) | t)) & 1) != 0;     // BBSI (14, 15)
                 };
                 jumpTo(take ? target : next);
             }
@@ -215,10 +220,12 @@ public final class XtensaCpu extends AbstractCpu {
                         long result = syscalls.dispatch(Arch.XTENSA, number & 0xFFFF_FFFFL,
                                 a[6] & 0xFFFF_FFFFL, a[3] & 0xFFFF_FFFFL,
                                 a[4] & 0xFFFF_FFFFL, a[5] & 0xFFFF_FFFFL,
-                                a[7] & 0xFFFF_FFFFL, a[8] & 0xFFFF_FFFFL);
+                                a[8] & 0xFFFF_FFFFL, a[9] & 0xFFFF_FFFFL);
                         write(2, (int) result);
                         jumpTo(next);
-                    } else if (r == 2 && s == 0 && t == 15) { // NOP
+                    } else if (r == 2 && s == 0
+                            && (t <= 3 || t == 8 || t == 12 || t == 13 || t == 15)) {
+                        // ISYNC / RSYNC / ESYNC / DSYNC / EXCW / MEMW / EXTW / NOP
                         jumpTo(next);
                     } else {
                         throw unsupported(insn, at);
@@ -228,23 +235,37 @@ public final class XtensaCpu extends AbstractCpu {
                 case 2 -> { write(r, a[s] | a[t]); jumpTo(next); }       // OR
                 case 3 -> { write(r, a[s] ^ a[t]); jumpTo(next); }       // XOR
                 case 6 -> { // NEG / ABS
+                    if (s > 1) {
+                        throw unsupported(insn, at);
+                    }
                     write(r, s == 0 ? -a[t] : Math.abs(a[t]));
                     jumpTo(next);
                 }
                 case 8 -> { write(r, a[s] + a[t]); jumpTo(next); }       // ADD
+                case 9, 10, 11 -> { // ADDX2 / ADDX4 / ADDX8
+                    write(r, (a[s] << (op2 - 8)) + a[t]);
+                    jumpTo(next);
+                }
                 case 12 -> { write(r, a[s] - a[t]); jumpTo(next); }      // SUB
+                case 13, 14, 15 -> { // SUBX2 / SUBX4 / SUBX8
+                    write(r, (a[s] << (op2 - 12)) - a[t]);
+                    jumpTo(next);
+                }
                 default -> throw unsupported(insn, at);
             }
             return;
         }
         if (op1 == 1) {
             switch (op2) {
-                case 1 -> { // SLLI: shift = 32 - sal, sal = (bit20 << 4) | t
+                case 0, 1 -> { // SLLI: shift = 32 - sal, sal = (bit20 << 4) | t
                     int sal = (((int) ((insn >>> 20) & 1)) << 4) | t;
-                    write(r, a[s] << ((32 - sal) & 31));
+                    if (sal == 0) { // a shift by 32 is not encodable
+                        throw unsupported(insn, at);
+                    }
+                    write(r, a[s] << (32 - sal));
                     jumpTo(next);
                 }
-                case 3 -> { // SRAI: shift = (bit20 << 4) | s
+                case 2, 3 -> { // SRAI: shift = (bit20 << 4) | s
                     int shift = (((int) ((insn >>> 20) & 1)) << 4) | s;
                     write(r, a[t] >> (shift & 31));
                     jumpTo(next);
@@ -257,18 +278,20 @@ public final class XtensaCpu extends AbstractCpu {
             }
             return;
         }
+        if (op1 == 4 || op1 == 5) { // EXTUI: shift = (op1[0] << 4) | s, width = op2 + 1
+            write(r, (a[t] >>> (((op1 & 1) << 4) | s)) & ((1 << (op2 + 1)) - 1));
+            jumpTo(next);
+            return;
+        }
         if (op1 == 3) {
-            if (op2 == 0) { // RSR
-                int sr = (r << 4) | s;
-                write(t, sr == 5 ? litbase : 0);
+            int specialRegister = (r << 4) | s;
+            if (op2 == 0 && specialRegister == LITBASE) { // RSR
+                write(t, litbase);
                 jumpTo(next);
                 return;
             }
-            if (op2 == 1) { // WSR
-                int sr = (r << 4) | s;
-                if (sr == 5) {
-                    litbase = a[t];
-                }
+            if (op2 == 1 && specialRegister == LITBASE && (a[t] & 1) == 0) { // WSR
+                litbase = a[t]; // bit 0 would enable LITBASE-relative L32R
                 jumpTo(next);
                 return;
             }

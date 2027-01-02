@@ -142,19 +142,10 @@ public final class Rdna4Cpu extends AbstractCpu {
         return value == 0 ? -1 : Integer.numberOfTrailingZeros(value);
     }
 
+    /** Counts the leading bits equal to the sign bit, or returns -1 if all bits are equal. */
     private static int leadingSignBits(int value) {
-        if (value == 0 || value == -1) {
-            return -1;
-        }
-        int sign = value >>> 31;
-        int count = 0;
-        for (int bit = 30; bit >= 0; bit--) {
-            if (((value >>> bit) & 1) != sign) {
-                break;
-            }
-            count++;
-        }
-        return count;
+        int differing = value ^ (value >> 31);
+        return differing == 0 ? -1 : Integer.numberOfLeadingZeros(differing);
     }
 
     private static int bitfieldMask(int width, int offset) {
@@ -166,23 +157,19 @@ public final class Rdna4Cpu extends AbstractCpu {
     }
 
     private static int bitfieldExtractUnsigned(int value, int shift, int width) {
-        int w = width & 31;
-        if (w == 0) {
+        if (width == 0) {
             return 0;
         }
-        return (value >>> (shift & 31)) & (0xFFFF_FFFF >>> (32 - w));
+        int shifted = value >>> (shift & 31);
+        return width >= 32 ? shifted : shifted & ((1 << width) - 1);
     }
 
     private static int bitfieldExtractSigned(int value, int shift, int width) {
-        int w = width & 31;
-        if (w == 0) {
+        if (width == 0) {
             return 0;
         }
-        int result = bitfieldExtractUnsigned(value, shift, w);
-        if (w < 32 && ((result >>> (w - 1)) & 1) != 0) {
-            result |= -1 << w;
-        }
-        return result;
+        int shifted = value >> (shift & 31);
+        return width >= 32 ? shifted : (shifted << (32 - width)) >> (32 - width);
     }
 
     private int scalar(int code, int literal) {
@@ -808,8 +795,8 @@ public final class Rdna4Cpu extends AbstractCpu {
                 case 1 -> result = carryIn != 0 ? b : a; // V_CNDMASK_B32
                 case 9 -> result = sext24(a) * sext24(b); // V_MUL_I32_I24
                 case 10 -> result = (int) (((long) sext24(a) * (long) sext24(b)) >>> 32);
-                case 11 -> result = (int) (ulong(a) * (ulong(b) & 0x00FF_FFFFL));
-                case 12 -> result = (int) ((ulong(a) * (ulong(b) & 0x00FF_FFFFL)) >>> 32);
+                case 11 -> result = (int) ((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL));
+                case 12 -> result = (int) (((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL)) >>> 32);
                 case 17 -> result = a < b ? a : b;
                 case 18 -> result = a > b ? a : b;
                 case 19 -> result = Integer.compareUnsigned(a, b) < 0 ? a : b;
@@ -1035,12 +1022,12 @@ public final class Rdna4Cpu extends AbstractCpu {
             switch (op) {
                 case 9, 265, 267 -> result = op == 9 || op == 265
                         ? sext24(a) * sext24(b)
-                        : (int) (ulong(a) * (ulong(b) & 0x00FF_FFFFL));
+                        : (int) ((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL));
                 case 10, 266, 268 -> result = op == 10 || op == 266
                         ? (int) (((long) sext24(a) * (long) sext24(b)) >>> 32)
-                        : (int) ((ulong(a) * (ulong(b) & 0x00FF_FFFFL)) >>> 32);
-                case 11 -> result = (int) (ulong(a) * (ulong(b) & 0x00FF_FFFFL));
-                case 12 -> result = (int) ((ulong(a) * (ulong(b) & 0x00FF_FFFFL)) >>> 32);
+                        : (int) (((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL)) >>> 32);
+                case 11 -> result = (int) ((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL));
+                case 12 -> result = (int) (((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL)) >>> 32);
                 case 17, 273 -> result = a < b ? a : b;
                 case 18, 274 -> result = a > b ? a : b;
                 case 19, 275 -> result = Integer.compareUnsigned(a, b) < 0 ? a : b;
@@ -1085,7 +1072,7 @@ public final class Rdna4Cpu extends AbstractCpu {
             int c = vectorSource(src2, lane, literal);
             int result = switch (op) {
                 case 522 -> sext24(a) * sext24(b) + c;
-                case 523 -> (int) (ulong(a) * (ulong(b) & 0x00FF_FFFFL) + ulong(c));
+                case 523 -> (int) ((a & 0x00FF_FFFFL) * (b & 0x00FF_FFFFL) + ulong(c));
                 case 528 -> bitfieldExtractUnsigned(a, b & 31, c & 31);
                 case 529 -> bitfieldExtractSigned(a, b & 31, c & 31);
                 case 538 -> Math.min(a, Math.min(b, c));
@@ -1137,7 +1124,7 @@ public final class Rdna4Cpu extends AbstractCpu {
                 writeScalar(sdata + 1, (int) (value >>> 32));
             }
             case 8 -> { // S_LOAD_I8
-                writeScalar(sdata, memory.read8(address));
+                writeScalar(sdata, (byte) memory.read8(address));
             }
             case 9 -> { // S_LOAD_U8
                 writeScalar(sdata, memory.read8(address) & 0xFF);
@@ -1192,7 +1179,7 @@ public final class Rdna4Cpu extends AbstractCpu {
             case 57 -> { // DS_LOAD_I8
                 forEachLane(lane -> {
                     long address = ulong(v[vaddr][lane]) + singleOffset;
-                    v[vdst][lane] = memory.read8(address);
+                    v[vdst][lane] = (byte) memory.read8(address);
                 });
             }
             case 58 -> { // DS_LOAD_U8

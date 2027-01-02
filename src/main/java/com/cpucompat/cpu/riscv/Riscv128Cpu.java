@@ -109,10 +109,9 @@ public final class Riscv128Cpu extends AbstractCpu {
                 if (funct3 != 0) {
                     throw illegal(insn, at);
                 }
-                BigInteger target = x[rs1].add(BigInteger.valueOf(sx((insn >>> 20) & 0xFFF, 12)))
-                        .subtract(BigInteger.ONE).andNot(BigInteger.ONE);
+                BigInteger target = x[rs1].add(BigInteger.valueOf(sx((insn >>> 20) & 0xFFF, 12)));
                 setX(rd, u(next));
-                pc = target.longValue();
+                pc = target.longValue() & ~1L;
             }
             case 0x63 -> { // conditional branches
                 long imm = ((insn >>> 31) << 12)
@@ -204,8 +203,8 @@ public final class Riscv128Cpu extends AbstractCpu {
                 if (funct7 == 0x01) {
                     result = switch (funct3) {
                         case 0 -> a.multiply(b);
-                        case 1 -> a.multiply(b).shiftRight(128);
-                        case 2 -> a.multiply(signed(b)).shiftRight(128);
+                        case 1 -> signed(a).multiply(signed(b)).shiftRight(128);
+                        case 2 -> signed(a).multiply(b).shiftRight(128);
                         case 3 -> a.multiply(b).shiftRight(128);
                         case 4 -> b.equals(BigInteger.ZERO) ? BigInteger.valueOf(-1) : div(a, b);
                         case 5 -> b.equals(BigInteger.ZERO) ? BigInteger.valueOf(-1) : a.divide(b);

@@ -7,6 +7,7 @@ import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
+import com.cpucompat.memory.MemoryFault;
 import com.cpucompat.sys.SyscallHandler;
 import com.oracle.truffle.api.HostCompilerDirectives;
 import java.math.BigInteger;
@@ -40,6 +41,7 @@ public final class X86Cpu extends AbstractCpu {
     private boolean zf;
     private boolean sf;
     private boolean of;
+    private boolean df;
     private long parityResult;
     private boolean parityValid;
 
@@ -61,6 +63,8 @@ public final class X86Cpu extends AbstractCpu {
     private static final class Block {
         long start;
         long version;
+        long lastByte; // the last instruction may extend into the next page
+        long lastVersion;
         Decoded[] instructions = new Decoded[MAX_BLOCK_SIZE];
         int count;
         boolean fallback;
@@ -149,6 +153,12 @@ public final class X86Cpu extends AbstractCpu {
     private static final int K_BT_IMM = 51;
     private static final int K_MOV_MOFFS_LOAD = 52;
     private static final int K_MOV_MOFFS_STORE = 53;
+    private static final int K_SHIFT_DOUBLE = 54;
+    private static final int K_CARRY_FLAG = 55;
+    private static final int K_STRING = 56;
+    private static final int K_DIRECTION_FLAG = 57;
+    /** Repetitions of a string instruction executed in one step. */
+    private static final int STRING_CHUNK = 4096;
 
     /** Parsed operand and operation for one cached x86 instruction site. */
     private static final class Decoded {
@@ -196,7 +206,7 @@ public final class X86Cpu extends AbstractCpu {
         java.util.Arrays.fill(regs, 0);
         pc = mode32 ? entry & MASK32 : entry;
         regs[RSP] = mode32 ? stackPointer & MASK32 : stackPointer;
-        cf = pf = af = zf = sf = of = false;
+        cf = pf = af = zf = sf = of = df = false;
         parityResult = 0;
         parityValid = true;
     }
@@ -501,6 +511,7 @@ public final class X86Cpu extends AbstractCpu {
         boolean addr32Local = mode32;
         int rexLocal = 0;
         boolean rexPres = false;
+        int repeat = 0;
         e.kind = K_FALLBACK;
         e.imm = 0;
         e.aluOp = 0;
@@ -523,9 +534,12 @@ public final class X86Cpu extends AbstractCpu {
                 addr32Local = true;
                 rexLocal = 0;
                 rexPres = false;
+            } else if (b == 0x64 || b == 0x65) {
+                return; // FS/GS-relative: reported by stepGeneric
             } else if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26
-                    || b == 0x64 || b == 0x65 || b == 0xF0 || b == 0xF2 || b == 0xF3) {
+                    || b == 0xF0 || b == 0xF2 || b == 0xF3) {
                 d.u8();
+                if (b >= 0xF2) repeat = b;
                 rexLocal = 0;
                 rexPres = false;
             } else if (!mode32 && b >= 0x40 && b <= 0x4F) {
@@ -836,6 +850,21 @@ public final class X86Cpu extends AbstractCpu {
                     e.width = width;
                 }
             }
+            case 0xA4, 0xA5, 0xA6, 0xA7, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF -> { // string instructions
+                e.kind = K_STRING;
+                e.aluOp = op;
+                e.width = (op & 1) == 0 ? 1 : opsize;
+                e.imm = repeat;
+                e.disp = at;
+            }
+            case 0xFC, 0xFD -> { // CLD / STD
+                e.kind = K_DIRECTION_FLAG;
+                e.aluOp = op;
+            }
+            case 0xF5, 0xF8, 0xF9 -> { // CMC / CLC / STC
+                e.kind = K_CARRY_FLAG;
+                e.aluOp = op;
+            }
             case 0xFE -> { // Group 4: INC/DEC r/m8
                 decodeOperandInto(d, rexLocal, addr32Local, e);
                 int group = e.reg & 7;
@@ -948,6 +977,13 @@ public final class X86Cpu extends AbstractCpu {
                 decodeOperandInto(d, rexBits, addr32Local, e);
                 e.kind = K_BSF_BSR;
                 e.aluOp = op2;
+                e.width = width;
+            }
+            case 0xA4, 0xA5, 0xAC, 0xAD -> { // SHLD / SHRD r/m, r, imm8 or CL
+                decodeOperandInto(d, rexBits, addr32Local, e);
+                e.kind = K_SHIFT_DOUBLE;
+                e.aluOp = op2;
+                e.imm = (op2 & 1) == 0 ? d.u8() : 0;
                 e.width = width;
             }
             case 0xA3, 0xAB, 0xB3, 0xBB -> { // BT / BTS / BTR / BTC r/m, r
@@ -1224,7 +1260,7 @@ public final class X86Cpu extends AbstractCpu {
             }
             case K_IMUL_R_RM_IMM -> {
                 int width = e.width;
-                writeReg(e.reg, width, imulThree(readOperand(e, width), e.imm, 1, width));
+                writeReg(e.reg, width, imulTwo(readOperand(e, width), e.imm, width));
                 pc = e.nextPc;
             }
             case K_GROUP3 -> {
@@ -1267,19 +1303,12 @@ public final class X86Cpu extends AbstractCpu {
                 pc = e.nextPc;
             }
             case K_CMOVCC -> {
-                if (jcc(e.aluOp)) {
-                    writeReg(e.reg, e.width, readOperand(e, e.width));
-                }
+                // The source is always read, and a 32-bit CMOV always clears the upper half.
+                long value = readOperand(e, e.width);
+                writeReg(e.reg, e.width, jcc(e.aluOp) ? value : readReg(e.reg, e.width));
                 pc = e.nextPc;
             }
-            case K_SYSCALL -> {
-                long result = syscalls.dispatch(Arch.X86_64, regs[RAX],
-                        regs[RDI], regs[RSI], regs[RDX], regs[10], regs[8], regs[9]);
-                regs[RAX] = result;
-                regs[RCX] = e.nextPc;
-                regs[11] = flagsWord();
-                pc = e.nextPc;
-            }
+            case K_SYSCALL -> syscall64(e.nextPc);
             case K_INT80 -> {
                 long result = syscalls.dispatch(Arch.X86_32, regs[RAX] & MASK32,
                         regs[3], regs[RCX], regs[RDX], regs[RSI], regs[RDI], regs[RBP]);
@@ -1406,8 +1435,88 @@ public final class X86Cpu extends AbstractCpu {
                 writeMemory(e.imm, e.width, readReg(RAX, e.width));
                 pc = e.nextPc;
             }
+            case K_SHIFT_DOUBLE -> {
+                int width = e.width;
+                int count = (e.aluOp & 1) == 0 ? (int) e.imm : (int) regs[RCX];
+                writeOperand(e, width, shiftDouble(e.aluOp >= 0xAC, width,
+                        readOperand(e, width), readReg(e.reg, width), count));
+                pc = e.nextPc;
+            }
+            case K_STRING -> stringInstruction(e.aluOp, e.width, (int) e.imm, e.addr32, e.disp, e.nextPc);
+            case K_DIRECTION_FLAG -> {
+                df = e.aluOp == 0xFD;
+                pc = e.nextPc;
+            }
+            case K_CARRY_FLAG -> {
+                setCarryFlag(e.aluOp);
+                pc = e.nextPc;
+            }
             default -> throw new IllegalStateException();
         }
+    }
+
+    /**
+     * Executes MOVS, CMPS, STOS, LODS or SCAS. A repeated instruction runs a
+     * bounded number of iterations and leaves pc on itself until it is done, so
+     * faults see precise registers and the step limit still applies.
+     */
+    private void stringInstruction(int op, int width, int repeat, boolean address32, long at, long next) {
+        long mask = address32 ? MASK32 : -1L;
+        long delta = df ? -width : width;
+        for (int i = 0; i < STRING_CHUNK; i++) {
+            if (repeat != 0 && (regs[RCX] & mask) == 0) {
+                pc = next;
+                return;
+            }
+            long source = regs[RSI] & mask;
+            long target = regs[RDI] & mask;
+            int kind = op & 0xFE;
+            switch (kind) {
+                case 0xA4 -> writeMemory(target, width, readMemory(source, width));       // MOVS
+                case 0xA6 -> alu(7, readMemory(source, width), readMemory(target, width), width); // CMPS
+                case 0xAA -> writeMemory(target, width, readReg(RAX, width));             // STOS
+                case 0xAC -> writeReg(RAX, width, readMemory(source, width));             // LODS
+                default -> alu(7, readReg(RAX, width), readMemory(target, width), width); // SCAS
+            }
+            if (kind == 0xA4 || kind == 0xA6 || kind == 0xAC) {
+                regs[RSI] = (source + delta) & mask;
+            }
+            if (kind != 0xAC) {
+                regs[RDI] = (target + delta) & mask;
+            }
+            if (repeat == 0) {
+                pc = next;
+                return;
+            }
+            regs[RCX] = ((regs[RCX] & mask) - 1) & mask;
+            boolean compares = kind == 0xA6 || kind == 0xAE;
+            if (compares && zf != (repeat == 0xF3)) { // REPE stops on ZF=0, REPNE on ZF=1
+                pc = next;
+                return;
+            }
+        }
+        pc = at;
+    }
+
+    private void syscall64(long next) {
+        long result = syscalls.dispatch(Arch.X86_64, regs[RAX],
+                regs[RDI], regs[RSI], regs[RDX], regs[10], regs[8], regs[9]);
+        regs[RCX] = next;
+        regs[11] = flagsWord();
+        if (syscalls.isDarwin()) { // Darwin flags errors in CF and returns a positive errno
+            cf = SyscallHandler.isError(result);
+            result = cf ? -result : result;
+        }
+        regs[RAX] = result;
+        pc = next;
+    }
+
+    private void setCarryFlag(int opcode) {
+        cf = switch (opcode) {
+            case 0xF5 -> !cf;
+            case 0xF8 -> false;
+            default -> true;
+        };
     }
 
     private long readRM(RM rm, int width, Decoder d) {
@@ -1448,6 +1557,7 @@ public final class X86Cpu extends AbstractCpu {
         if (af) value |= 0x010;
         if (zf) value |= 0x040;
         if (sf) value |= 0x080;
+        if (df) value |= 0x400;
         if (of) value |= 0x800;
         return value;
     }
@@ -1459,6 +1569,7 @@ public final class X86Cpu extends AbstractCpu {
         af = (value & 0x010) != 0;
         zf = (value & 0x040) != 0;
         sf = (value & 0x080) != 0;
+        df = (value & 0x400) != 0;
         of = (value & 0x800) != 0;
     }
 
@@ -1610,33 +1721,6 @@ public final class X86Cpu extends AbstractCpu {
         return result;
     }
 
-    private long imulThree(long a, long b, long imm, int width) {
-        long result;
-        boolean overflow;
-        switch (width) {
-            case 2 -> {
-                int full = (short) a * (short) b * (short) imm;
-                result = (short) full;
-                overflow = full != (short) full;
-            }
-            case 4 -> {
-                long full = (long) (int) a * (int) b * (int) imm;
-                result = (int) full;
-                overflow = full != (int) full;
-            }
-            case 8 -> {
-                BigInteger full = BigInteger.valueOf(a).multiply(BigInteger.valueOf(b))
-                        .multiply(BigInteger.valueOf(imm));
-                result = full.longValue();
-                overflow = !full.equals(BigInteger.valueOf(result));
-            }
-            default -> throw new CpuException("invalid IMUL operand size");
-        }
-        cf = overflow;
-        of = overflow;
-        return result;
-    }
-
     private long shift(int op, int width, long value, int rawCount) {
         int bits = width * 8;
         long mask = widthMask(width);
@@ -1648,8 +1732,7 @@ public final class X86Cpu extends AbstractCpu {
         switch (op) {
             case 0 -> { // ROL
                 int r = count % bits;
-                if (r == 0) return value;
-                long result = ((value << r) | (value >>> (bits - r))) & mask;
+                long result = r == 0 ? value : ((value << r) | (value >>> (bits - r))) & mask;
                 cf = (result & 1) != 0;
                 if (count == 1) {
                     of = (((result >>> (bits - 1)) & 1) != 0) != cf;
@@ -1658,16 +1741,39 @@ public final class X86Cpu extends AbstractCpu {
             }
             case 1 -> { // ROR
                 int r = count % bits;
-                if (r == 0) return value;
-                long result = ((value >>> r) | (value << (bits - r))) & mask;
+                long result = r == 0 ? value : ((value >>> r) | (value << (bits - r))) & mask;
                 cf = ((result >>> (bits - 1)) & 1) != 0;
                 if (count == 1) {
                     of = cf != (((result >>> (bits - 2)) & 1) != 0);
                 }
                 return result;
             }
+            case 2 -> { // RCL
+                long result = value;
+                for (int i = count % (bits + 1); i > 0; i--) {
+                    boolean top = ((result >>> (bits - 1)) & 1) != 0;
+                    result = ((result << 1) | (cf ? 1 : 0)) & mask;
+                    cf = top;
+                }
+                if (count == 1) {
+                    of = (((result >>> (bits - 1)) & 1) != 0) != cf;
+                }
+                return result;
+            }
+            case 3 -> { // RCR
+                long result = value;
+                for (int i = count % (bits + 1); i > 0; i--) {
+                    boolean low = (result & 1) != 0;
+                    result = (result >>> 1) | (cf ? 1L << (bits - 1) : 0);
+                    cf = low;
+                }
+                if (count == 1) {
+                    of = (((result >>> (bits - 1)) ^ (result >>> (bits - 2))) & 1) != 0;
+                }
+                return result;
+            }
             case 4, 6 -> { // SHL / SAL
-                boolean last = count < bits && (((value >>> (bits - count)) & 1) != 0);
+                boolean last = count <= bits && (((value >>> (bits - count)) & 1) != 0);
                 long result = (value << count) & mask;
                 cf = last;
                 if (count == 1) {
@@ -1678,7 +1784,7 @@ public final class X86Cpu extends AbstractCpu {
                 return result;
             }
             case 5 -> { // SHR
-                boolean last = count < bits && (((value >>> (count - 1)) & 1) != 0);
+                boolean last = count <= bits && (((value >>> (count - 1)) & 1) != 0);
                 long result = (value >>> count) & mask;
                 cf = last;
                 if (count == 1) {
@@ -1702,6 +1808,25 @@ public final class X86Cpu extends AbstractCpu {
             }
             default -> throw new CpuException("unsupported x86 shift group " + op);
         }
+    }
+
+    private long shiftDouble(boolean right, int width, long value, long fill, int rawCount) {
+        int bits = width * 8;
+        int count = rawCount & (width == 8 ? 0x3F : 0x1F);
+        if (count == 0) {
+            return value;
+        }
+        if (count > bits) { // 16-bit only; the architectural result is undefined
+            count -= bits;
+            value = fill;
+        }
+        long low = count == bits ? fill : right ? value >>> count : value << count;
+        long high = count == bits ? 0 : right ? fill << (bits - count) : fill >>> (bits - count);
+        long result = (low | high) & widthMask(width);
+        cf = ((right ? value >>> (count - 1) : value >>> (bits - count)) & 1) != 0;
+        of = (((value ^ result) >>> (bits - 1)) & 1) != 0;
+        setSZP(result, bits);
+        return result;
     }
 
     private void shiftModRM(int op, int width, ModRM m, int count, Decoder d) {
@@ -1890,6 +2015,14 @@ public final class X86Cpu extends AbstractCpu {
         if (divisor == 0) {
             throw new CpuException("x86 division by zero");
         }
+        long low = regs[RAX];
+        // Compilers extend RAX into RDX, so a 64-bit division is almost always enough.
+        if (signed ? regs[RDX] == low >> 63 && !(low == Long.MIN_VALUE && divisor == -1)
+                : regs[RDX] == 0) {
+            regs[RAX] = signed ? low / divisor : Long.divideUnsigned(low, divisor);
+            regs[RDX] = signed ? low % divisor : Long.remainderUnsigned(low, divisor);
+            return;
+        }
         BigInteger q;
         BigInteger r;
         if (signed) {
@@ -1917,7 +2050,7 @@ public final class X86Cpu extends AbstractCpu {
     private boolean isBlockTerminator(int kind) {
         return switch (kind) {
             case K_JMP_REL, K_JMP_RM, K_CALL_REL, K_CALL_RM,
-                    K_RET, K_RET_IMM, K_SYSCALL, K_INT80, K_LOOP -> true;
+                    K_RET, K_RET_IMM, K_SYSCALL, K_INT80, K_LOOP, K_STRING -> true;
             default -> false;
         };
     }
@@ -1925,8 +2058,8 @@ public final class X86Cpu extends AbstractCpu {
     private static boolean writesMemory(Decoded e) {
         return switch (e.kind) {
             case K_MOV_RM_R, K_MOV_RM_IMM, K_INCDEC, K_POP_RM, K_XCHG_RM_R,
-                    K_SHIFT_IMM, K_SHIFT_CL, K_SHIFT_1, K_SETCC -> e.hasMem;
-            case K_MOV_MOFFS_STORE -> true;
+                    K_SHIFT_IMM, K_SHIFT_CL, K_SHIFT_1, K_SHIFT_DOUBLE, K_SETCC -> e.hasMem;
+            case K_MOV_MOFFS_STORE, K_STRING -> true;
             case K_ALU_RM_R, K_ALU_R_IMM -> e.hasMem && e.aluOp != 7;
             case K_GROUP3 -> e.hasMem && (e.aluOp == 2 || e.aluOp == 3);
             case K_PUSH_R, K_PUSH_IMM, K_PUSH_RM, K_PUSH_FLAGS, K_CALL_REL, K_CALL_RM -> true;
@@ -1934,9 +2067,8 @@ public final class X86Cpu extends AbstractCpu {
         };
     }
 
-    private Block buildBlock(long at, long codeVersion, Block ignored) {
+    private Block buildBlock(long at, long codeVersion) {
         Block b = new Block();
-        for (int i = 0; i < b.instructions.length; i++) b.instructions[i] = new Decoded();
         b.start = at;
         b.version = codeVersion;
         b.fallback = false;
@@ -1944,14 +2076,19 @@ public final class X86Cpu extends AbstractCpu {
         long cursor = at;
         int count = 0;
         while (count < MAX_BLOCK_SIZE) {
-            Decoded e = b.instructions[count];
-            decodeInstruction(cursor, e);
-            e.writesMemory = writesMemory(e);
-            count++;
+            Decoded e = new Decoded();
+            try {
+                decodeInstruction(cursor, e);
+            } catch (MemoryFault fault) {
+                e.kind = K_FALLBACK; // stepGeneric faults if this is really reached
+            }
             if (e.kind == K_FALLBACK) {
-                b.fallback = true;
+                b.fallback = count == 0; // otherwise run the decoded instructions first
                 break;
             }
+            e.writesMemory = writesMemory(e);
+            b.instructions[count++] = e;
+            b.lastByte = e.nextPc - 1;
             if (isBlockTerminator(e.kind)) {
                 break;
             }
@@ -1961,6 +2098,7 @@ public final class X86Cpu extends AbstractCpu {
             }
         }
         b.count = count;
+        b.lastVersion = b.fallback ? 0 : memory.codeVersion(b.lastByte);
         return b;
     }
 
@@ -1990,8 +2128,9 @@ public final class X86Cpu extends AbstractCpu {
                 }
                 int slot = (int) (at >>> 1) & (BLOCK_CACHE_SIZE - 1);
                 b = blockCache[slot];
-                if (b == null || b.start != at || b.version != codeVersion) {
-                    b = buildBlock(at, codeVersion, b);
+                if (b == null || b.start != at || b.version != codeVersion
+                        || (!b.fallback && b.lastVersion != memory.codeVersion(b.lastByte))) {
+                    b = buildBlock(at, codeVersion);
                     blockCache[slot] = b;
                 }
                 if (b.fallback) {
@@ -2038,7 +2177,7 @@ public final class X86Cpu extends AbstractCpu {
     public void step() {
         long at = mode32 ? pc & MASK32 : pc;
         long codeVersion = memory.codeVersion(at);
-        if (codeVersion >= 0) {
+        if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
             int slot = (int) (at >>> 1) & (DECODE_CACHE_SIZE - 1);
             Decoded e = decodeCache[slot];
             if (e != null && e.address == at && e.version == codeVersion) {
@@ -2086,6 +2225,7 @@ public final class X86Cpu extends AbstractCpu {
         Decoder d = decoder;
         d.reset(at, cachedBytes);
         boolean opsize16 = false;
+        int repeat = 0;
 
         // Prefixes. A legacy prefix after REX cancels that REX.
         while (true) {
@@ -2103,9 +2243,13 @@ public final class X86Cpu extends AbstractCpu {
                 addr32 = true;
                 rex = 0;
                 rexPresent = false;
+            } else if (b == 0x64 || b == 0x65) {
+                throw new CpuException(String.format(
+                        "%s FS/GS segment bases (TLS) are not supported at 0x%x", arch().displayName(), at));
             } else if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26
-                    || b == 0x64 || b == 0x65 || b == 0xF0 || b == 0xF2 || b == 0xF3) {
+                    || b == 0xF0 || b == 0xF2 || b == 0xF3) {
                 d.u8();
+                if (b >= 0xF2) repeat = b;
                 rex = 0;
                 rexPresent = false;
             } else if (!mode32 && b >= 0x40 && b <= 0x4F) {
@@ -2237,7 +2381,7 @@ public final class X86Cpu extends AbstractCpu {
             case 0x69, 0x6B -> { // IMUL r, r/m, imm
                 ModRM m = decodeModRM(d, rex);
                 long imm = op == 0x6B ? (byte) d.u8() : readImm(opsize, d);
-                long result = imulThree(readRM(m.rm, opsize, d), imm, 1, opsize);
+                long result = imulTwo(readRM(m.rm, opsize, d), imm, opsize);
                 writeReg(m.reg, opsize, result);
                 pc = d.pos;
             }
@@ -2450,6 +2594,16 @@ public final class X86Cpu extends AbstractCpu {
                 }
                 pc = d.pos;
             }
+            case 0xA4, 0xA5, 0xA6, 0xA7, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE, 0xAF -> // string instructions
+                    stringInstruction(op, (op & 1) == 0 ? 1 : opsize, repeat, addr32 || mode32, at, d.pos);
+            case 0xFC, 0xFD -> { // CLD / STD
+                df = op == 0xFD;
+                pc = d.pos;
+            }
+            case 0xF5, 0xF8, 0xF9 -> { // CMC / CLC / STC
+                setCarryFlag(op);
+                pc = d.pos;
+            }
             case 0xFE -> { // Group 4: INC/DEC r/m8
                 ModRM m = decodeModRM(d, rex);
                 int group = m.reg & 7;
@@ -2498,12 +2652,7 @@ public final class X86Cpu extends AbstractCpu {
             throw unsupported(0x0F05L, at);
         }
         if (op2 == 0x05) { // SYSCALL
-            long result = syscalls.dispatch(Arch.X86_64, regs[RAX],
-                    regs[RDI], regs[RSI], regs[RDX], regs[10], regs[8], regs[9]);
-            regs[RAX] = result;
-            regs[RCX] = d.pos;
-            regs[11] = flagsWord();
-            pc = d.pos;
+            syscall64(d.pos);
             return;
         }
         if (op2 == 0x1F) { // multi-byte NOP
@@ -2532,9 +2681,8 @@ public final class X86Cpu extends AbstractCpu {
         }
         if (op2 >= 0x40 && op2 <= 0x4F) { // CMOVcc r, r/m
             ModRM m = decodeModRM(d, rexBits);
-            if (jcc(op2 & 0xF)) {
-                writeReg(m.reg, width, readRM(m.rm, width, d));
-            }
+            long value = readRM(m.rm, width, d);
+            writeReg(m.reg, width, jcc(op2 & 0xF) ? value : readReg(m.reg, width));
             pc = d.pos;
             return;
         }
@@ -2581,6 +2729,13 @@ public final class X86Cpu extends AbstractCpu {
                             : 63 - Long.numberOfLeadingZeros(value);
                     writeReg(m.reg, width, index);
                 }
+                pc = d.pos;
+            }
+            case 0xA4, 0xA5, 0xAC, 0xAD -> { // SHLD / SHRD r/m, r, imm8 or CL
+                ModRM m = decodeModRM(d, rexBits);
+                int count = (op2 & 1) == 0 ? d.u8() : (int) regs[RCX];
+                writeRM(m.rm, width, shiftDouble(op2 >= 0xAC, width, readRM(m.rm, width, d),
+                        readReg(m.reg, width), count), d);
                 pc = d.pos;
             }
             case 0xA3, 0xAB, 0xB3, 0xBB -> { // BT / BTS / BTR / BTC r/m, r

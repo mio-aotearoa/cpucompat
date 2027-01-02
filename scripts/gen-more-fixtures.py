@@ -72,18 +72,17 @@ def xtensa_hello():
     code_words.append(movi(6, 0))        # a6 = 0
     code_words.append(0x5000)            # syscall
     code_words.append(0x0080)            # ret
-    code_bytes = b"".join(xtensa_word(w) for w in code_words)
-    msg_addr = (ENTRY + len(code_bytes) + 4 + 3) & ~3
-    literal_addr = (ENTRY + len(code_bytes) + 3) & ~3
-    padding = literal_addr - (ENTRY + len(code_bytes))
-    l32r_pc = ENTRY + 3 * l32r_index
-    base = (l32r_pc + 3) & ~3
+    # L32R only reaches backwards, so a jump skips the literal placed before the code.
+    literal_addr = ENTRY + 4
+    code_addr = literal_addr + 4
+    msg_addr = code_addr + 3 * len(code_words)
+    jump = 6 | ((code_addr - (ENTRY + 4)) << 6)  # J: target = pc + 4 + offset
+    base = (code_addr + 3 * l32r_index + 3) & ~3
     offset = (literal_addr - base) // 4
     # L32R: op0=1, t=reg, imm16 at bits 23..8
     code_words[l32r_index] = 1 | (3 << 4) | ((offset & 0xFFFF) << 8)
-    code_bytes = b"".join(xtensa_word(w) for w in code_words)
-    return (code_bytes + b"\x00" * padding + struct.pack("<I", msg_addr)
-            + b"\x00" * (msg_addr - (literal_addr + 4)) + msg)
+    return (xtensa_word(jump) + b"\x00" + struct.pack("<I", msg_addr)
+            + b"".join(xtensa_word(w) for w in code_words) + msg)
 
 
 def ppc_addi(rt, ra, imm):

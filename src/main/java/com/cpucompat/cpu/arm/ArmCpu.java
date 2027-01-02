@@ -34,6 +34,8 @@ public final class ArmCpu extends AbstractCpu {
     private static final int K_LOADSTOREHALF = 8;
     private static final int K_BLOCK = 9;
     private static final int K_SVC = 10;
+    private static final int K_MISC = 11;
+    private static final int K_NOP = 12;
 
     private final long[] r = new long[16];
     private final InstructionCache insnCache = new InstructionCache();
@@ -80,6 +82,10 @@ public final class ArmCpu extends AbstractCpu {
     private void writeReg(int reg, long value, long at) {
         value &= MASK;
         if (reg == PC) {
+            if ((value & 1) != 0) { // writes to PC interwork on ARMv7
+                throw new CpuException("Thumb state is not supported (branch to 0x"
+                        + Long.toHexString(value) + " at 0x" + Long.toHexString(at) + ")");
+            }
             pc = value & ~3L;
         } else {
             r[reg] = value;
@@ -200,6 +206,19 @@ public final class ArmCpu extends AbstractCpu {
     }
 
     private static int classify(long insn) {
+        if ((insn >>> 28) == 15) { // unconditional space
+            boolean preload = (insn & 0xFD70_F000L) == 0xF550_F000L   // PLD / PLI immediate
+                    || (insn & 0xFD70_F010L) == 0xF750_F000L          // PLD / PLI register
+                    || (insn & 0xFF70_F000L) == 0xF450_F000L;
+            boolean barrier = (insn & 0xFFFF_FF00L) == 0xF57F_F000L;  // DMB / DSB / ISB / CLREX
+            return preload || barrier ? K_NOP : K_SLOW;
+        }
+        if ((insn & 0x0FFF_FF00L) == 0x0320_F000L) {
+            return K_NOP; // NOP and other hints
+        }
+        if (isMisc(insn)) {
+            return K_MISC;
+        }
         if ((insn & 0x0E00_0000L) == 0x0A00_0000L) {
             return K_BRANCH;
         }
@@ -211,14 +230,12 @@ public final class ArmCpu extends AbstractCpu {
         if (code == 0x0300_0000L || code == 0x0340_0000L) {
             return K_MOVEWIDE;
         }
-        long halfKey = insn & 0x0FF0_00F0L;
-        if ((insn & 0x0C00_0000L) == 0 && (insn & 0x0E00_0090L) != 0x0000_0090L
-                && halfKey != 0x0100_0080L && halfKey != 0x0160_0080L) {
-            return K_DATAPROC;
+        if ((insn & 0x0C00_0000L) == 0 && (insn & 0x0E00_0090L) != 0x0000_0090L) {
+            // TST/TEQ/CMP/CMN without S encode MRS, MSR, BKPT and similar instructions.
+            return (insn & 0x0190_0000L) == 0x0100_0000L ? K_SLOW : K_DATAPROC;
         }
         long divideKey = insn & 0x0FF0_F0F0L;
         if (divideKey == 0x0730_F010L || divideKey == 0x0710_F010L
-                || halfKey == 0x0100_0080L || halfKey == 0x0160_0080L
                 || (insn & 0x0FF0_00F0L) == 0x0060_0090L
                 || (insn & 0x0FC0_00F0L) == 0x0000_0090L
                 || (insn & 0x0F80_00F0L) == 0x0080_0090L) {
@@ -281,9 +298,6 @@ public final class ArmCpu extends AbstractCpu {
         if (!condition(cond)) {
             return;
         }
-        if (insn == 0xE320F000L || (insn & 0x0FFF_FFF0L) == 0x0320_F000L) {
-            return; // NOP and hints
-        }
         switch (kind) {
             case K_BRANCH -> execBranch(insn, at);
             case K_MOVEWIDE -> execMoveWide(insn, at);
@@ -295,15 +309,9 @@ public final class ArmCpu extends AbstractCpu {
             case K_LOADSTOREHALF -> execLoadStoreHalf(insn, at);
             case K_BLOCK -> execBlockTransfer(insn, at);
             case K_SVC -> execSvc(insn, at);
-            default -> {
-                if (!execBranch(insn, at) && !execMoveWide(insn, at) && !execDataProcessing(insn, at)
-                        && !execMultiply(insn, at) && !execBitField(insn, at) && !execExtend(insn, at)
-                        && !execLoadStore(insn, at) && !execLoadStoreHalf(insn, at)
-                        && !execBlockTransfer(insn, at) && !execSvc(insn, at)) {
-                    throw new CpuException("unsupported ARM instruction 0x" + Long.toHexString(insn)
-                            + " at 0x" + Long.toHexString(at));
-                }
-            }
+            case K_MISC -> execMisc(insn, at);
+            case K_NOP -> { }
+            default -> throw unsupported(insn, at);
         }
     }
 
@@ -347,10 +355,6 @@ public final class ArmCpu extends AbstractCpu {
         // with data processing when bit 25 is zero.
         if ((insn & 0x0E00_0090L) == 0x0000_0090L) {
             return false;
-        }
-        long halfKey = insn & 0x0FF0_00F0L;
-        if (halfKey == 0x0100_0080L || halfKey == 0x0160_0080L) {
-            return false; // halfword multiply
         }
         int opcode = (int) ((insn >>> 21) & 0xF);
         boolean s = ((insn >>> 20) & 1) != 0;
@@ -471,23 +475,108 @@ public final class ArmCpu extends AbstractCpu {
         return true;
     }
 
-    private boolean execMultiply(long insn, long at) {
-        long halfKey = insn & 0x0FF0_00F0L;
-        if (halfKey == 0x0100_0080L || halfKey == 0x0160_0080L) { // SMLABB / SMULBB
-            boolean mul = halfKey == 0x0160_0080L;
-            int rd = (int) ((insn >>> 16) & 0xF);
-            int ra = (int) ((insn >>> 12) & 0xF);
-            int rm = (int) ((insn >>> 8) & 0xF);
-            int rn = (int) (insn & 0xF);
-            long a = (short) (readReg(rn, at) & 0xFFFF);
-            long b = (short) (readReg(rm, at) & 0xFFFF);
-            long product = a * b;
-            if (!mul) {
-                product += sx(readReg(ra, at), 32);
+    /** Saturating, DSP multiply, bit-reversal, extend-and-add and packing instructions. */
+    private static boolean isMisc(long insn) {
+        long media = insn & 0x0FF0_00F0L;
+        return (insn & 0x0FFF_0FF0L) == 0x016F_0F10L                 // CLZ
+                || (insn & 0x0F90_00F0L) == 0x0100_0050L             // QADD / QSUB / QDADD / QDSUB
+                || (insn & 0x0F90_0090L) == 0x0100_0080L             // SMLAxy / SMULxy / SMLAWy / SMLALxy
+                || (insn & 0x0FF0_00F0L) == 0x0040_0090L             // UMAAL
+                || (insn & 0x0FBF_0F70L) == 0x06BF_0F30L             // REV / REV16 / RBIT / REVSH
+                || media == 0x0680_0070L || media == 0x06C0_0070L    // SXT(A)B16 / UXT(A)B16
+                || ((insn & 0x000F_0000L) != 0x000F_0000L
+                        && (media == 0x06A0_0070L || media == 0x06B0_0070L
+                        || media == 0x06E0_0070L || media == 0x06F0_0070L)) // SXTAB/H, UXTAB/H
+                || (insn & 0x0FF0_0030L) == 0x0680_0010L             // PKHBT / PKHTB
+                || (insn & 0x0FA0_0030L) == 0x06A0_0010L             // SSAT / USAT
+                || (insn & 0x0FF0_00D0L) == 0x0750_0010L             // SMMUL / SMMLA
+                || (insn & 0x0FF0_00D0L) == 0x0750_00D0L;            // SMMLS
+    }
+
+    private static long saturate(long value, long min, long max) {
+        return Math.max(min, Math.min(max, value));
+    }
+
+    private static long halfword(long value, boolean top) {
+        return (short) (top ? value >>> 16 : value);
+    }
+
+    private void execMisc(long insn, long at) {
+        int hi = (int) ((insn >>> 16) & 0xF);
+        int mid = (int) ((insn >>> 12) & 0xF);
+        int third = (int) ((insn >>> 8) & 0xF);
+        long m = readReg((int) (insn & 0xF), at);
+        if ((insn & 0x0FFF_0FF0L) == 0x016F_0F10L) { // CLZ
+            writeReg(mid, Integer.numberOfLeadingZeros((int) m), at);
+        } else if ((insn & 0x0F90_00F0L) == 0x0100_0050L) { // QADD / QSUB / QDADD / QDSUB
+            long n2 = sx(readReg(hi, at), 32);
+            if ((insn & 0x0040_0000L) != 0) {
+                n2 = saturate(2 * n2, Integer.MIN_VALUE, Integer.MAX_VALUE);
             }
-            writeReg(rd, product & MASK, at);
-            return true;
+            long sum = sx(m, 32) + ((insn & 0x0020_0000L) != 0 ? -n2 : n2);
+            writeReg(mid, saturate(sum, Integer.MIN_VALUE, Integer.MAX_VALUE), at);
+        } else if ((insn & 0x0F90_0090L) == 0x0100_0080L) { // halfword multiplies
+            boolean x = (insn & 0x20) != 0;
+            long s = halfword(readReg(third, at), (insn & 0x40) != 0);
+            switch ((int) ((insn >>> 21) & 3)) {
+                case 0 -> writeReg(hi, halfword(m, x) * s + readReg(mid, at), at); // SMLAxy
+                case 1 -> { // SMLAWy / SMULWy
+                    long product = (sx(m, 32) * s) >> 16;
+                    writeReg(hi, x ? product : product + readReg(mid, at), at);
+                }
+                case 2 -> { // SMLALxy
+                    long sum = ((readReg(hi, at) << 32) | readReg(mid, at)) + halfword(m, x) * s;
+                    writeReg(mid, sum, at);
+                    writeReg(hi, sum >>> 32, at);
+                }
+                default -> writeReg(hi, halfword(m, x) * s, at); // SMULxy
+            }
+        } else if ((insn & 0x0FF0_00F0L) == 0x0040_0090L) { // UMAAL
+            long sum = m * readReg(third, at) + readReg(hi, at) + readReg(mid, at);
+            writeReg(mid, sum, at);
+            writeReg(hi, sum >>> 32, at);
+        } else if ((insn & 0x0FBF_0F70L) == 0x06BF_0F30L) {
+            int value = (int) m;
+            boolean high = (insn & 0x0040_0000L) != 0;
+            boolean half = (insn & 0x80) != 0;
+            int swapped = Integer.reverseBytes(value);
+            writeReg(mid, high ? (half ? Short.reverseBytes((short) value) : Integer.reverse(value))
+                    : (half ? Integer.rotateLeft(swapped, 16) : swapped), at);
+        } else if ((insn & 0x0F80_00F0L) == 0x0680_0070L) { // SXTAB / SXTAH / UXTAB / UXTAH
+            long value = rotateRight(m, (int) ((insn >>> 10) & 3) * 8);
+            if ((insn & 0x0020_0000L) == 0) { // the two-halfword forms
+                boolean unsigned = (insn & 0x0040_0000L) != 0;
+                long low = unsigned ? value & 0xFF : sx(value, 8);
+                long high = unsigned ? (value >>> 16) & 0xFF : sx(value >>> 16, 8);
+                long n2 = hi == PC ? 0 : readReg(hi, at);
+                writeReg(mid, ((n2 + low) & 0xFFFF) | ((((n2 >>> 16) + high) & 0xFFFF) << 16), at);
+                return;
+            }
+            int bits = (insn & 0x0010_0000L) != 0 ? 16 : 8;
+            value = (insn & 0x0040_0000L) != 0 ? value & mask(bits) : sx(value, bits);
+            writeReg(mid, readReg(hi, at) + value, at);
+        } else if ((insn & 0x0FF0_0030L) == 0x0680_0010L) { // PKHBT / PKHTB
+            long shifted = operand2(insn & ~0x10L, at, false);
+            long n2 = readReg(hi, at);
+            writeReg(mid, (insn & 0x40) != 0 ? (n2 & 0xFFFF_0000L) | (shifted & 0xFFFF)
+                    : (shifted & 0xFFFF_0000L) | (n2 & 0xFFFF), at);
+        } else if ((insn & 0x0FA0_0030L) == 0x06A0_0010L) { // SSAT / USAT
+            long shifted = sx(operand2(insn & ~0x10L, at, false), 32);
+            int bits = (int) ((insn >>> 16) & 0x1F);
+            writeReg(mid, (insn & 0x0040_0000L) != 0 ? saturate(shifted, 0, mask(bits))
+                    : saturate(shifted, -(1L << bits), mask(bits)), at);
+        } else { // SMMUL / SMMLA / SMMLS
+            long product = sx(m, 32) * sx(readReg(third, at), 32);
+            long accumulator = mid == 15 ? 0 : readReg(mid, at) << 32;
+            long sum = (insn & 0x40) != 0 ? accumulator - product : accumulator + product;
+            if ((insn & 0x20) != 0) { // the R forms round
+                sum += 0x8000_0000L;
+            }
+            writeReg(hi, sum >>> 32, at);
         }
+    }
+
+    private boolean execMultiply(long insn, long at) {
         long divideKey = insn & 0x0FF0_F0F0L;
         if (divideKey == 0x0730_F010L || divideKey == 0x0710_F010L) { // UDIV / SDIV
             int rd = (int) ((insn >>> 16) & 0xF);

@@ -6,6 +6,7 @@ package com.cpucompat.cpu.x86;
 import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -117,12 +118,19 @@ public final class X86_16Cpu extends AbstractCpu {
     }
 
     private long readReg(int reg, int width) {
-        return width == 1 ? r[reg] & 0xFF : r[reg] & MASK16;
+        if (width == 1) { // 4-7 select AH, CH, DH and BH
+            return (reg < 4 ? r[reg] : r[reg - 4] >>> 8) & 0xFF;
+        }
+        return r[reg] & MASK16;
     }
 
     private void writeReg(int reg, int width, long value) {
         if (width == 1) {
-            r[reg] = (r[reg] & ~0xFFL) | (value & 0xFF);
+            if (reg < 4) {
+                r[reg] = (r[reg] & 0xFF00L) | (value & 0xFF);
+            } else {
+                r[reg - 4] = (r[reg - 4] & 0xFFL) | ((value & 0xFF) << 8);
+            }
         } else {
             r[reg] = value & MASK16;
         }
@@ -189,6 +197,8 @@ public final class X86_16Cpu extends AbstractCpu {
 
     private long alu(int op, long a, long b, int width) {
         long mask = width == 1 ? 0xFFL : 0xFFFFL;
+        a &= mask;
+        b &= mask; // immediates arrive sign-extended
         long result;
         switch (op) {
             case 0 -> { result = (a + b) & mask; flags(result, width, a, b, 0); }
@@ -276,22 +286,68 @@ public final class X86_16Cpu extends AbstractCpu {
             }
             case 4, 6 -> { // SHL / SAL
                 result = (value << c) & mask;
-                cf = ((value >>> (bits - c)) & 1) != 0;
+                cf = c <= bits && ((value >>> (bits - c)) & 1) != 0;
             }
             case 5 -> { // SHR
                 result = value >>> c;
                 cf = ((value >>> (c - 1)) & 1) != 0;
             }
             default -> { // SAR
-                result = (signExtend(value, bits) >> c) & mask;
-                cf = ((value >>> (c - 1)) & 1) != 0;
+                long wide = signExtend(value, bits);
+                result = (wide >> c) & mask;
+                cf = ((wide >> (c - 1)) & 1) != 0;
             }
         }
         result &= mask;
+        boolean top = (result & (1L << (bits - 1))) != 0;
+        if (c == 1) {
+            of = switch (op) {
+                case 0, 2, 4, 6 -> top != cf;
+                case 1, 3 -> top != ((result & (1L << (bits - 2))) != 0);
+                case 5 -> (value & (1L << (bits - 1))) != 0;
+                default -> false;
+            };
+        }
+        if (op < 4) { // rotates leave SF, ZF and PF unchanged
+            return result;
+        }
         zf = result == 0;
-        sf = (result & (1L << (bits - 1))) != 0;
+        sf = top;
         pf = (Integer.bitCount((int) result & 0xFF) & 1) == 0;
         return result;
+    }
+
+    /** Stores a product in AX (8-bit operands) or DX:AX (16-bit operands). */
+    private void writeProduct(int width, long product) {
+        r[AX] = product & MASK16;
+        if (width == 2) {
+            r[DX] = (product >> 16) & MASK16;
+        }
+    }
+
+    /** Divides AX by an 8-bit operand or DX:AX by a 16-bit operand. */
+    private void divide(int width, long value, boolean signed) {
+        int bits = width * 8;
+        long numerator = width == 1 ? r[AX] : (r[DX] << 16) | r[AX];
+        long divisor = value;
+        if (signed) {
+            numerator = signExtend(numerator, 2 * bits);
+            divisor = signExtend(divisor, bits);
+        }
+        if (divisor == 0) {
+            throw new CpuException("x86 division by zero");
+        }
+        long quotient = numerator / divisor;
+        long remainder = numerator % divisor;
+        if (signed ? quotient != signExtend(quotient, bits) : quotient >>> bits != 0) {
+            throw new CpuException("x86 division overflow");
+        }
+        if (width == 1) {
+            r[AX] = (quotient & 0xFF) | ((remainder & 0xFF) << 8);
+        } else {
+            r[AX] = quotient & MASK16;
+            r[DX] = remainder & MASK16;
+        }
     }
 
     @Override
@@ -445,8 +501,39 @@ public final class X86_16Cpu extends AbstractCpu {
             }
             case 0x8D -> { // LEA
                 ModRM m = decodeModRM(d);
+                if (m.rm.isReg) {
+                    throw illegal(op, at);
+                }
                 writeReg(m.reg, 2, m.rm.address);
             }
+            case 0x69, 0x6B -> { // IMUL r16, r/m16, imm
+                ModRM m = decodeModRM(d);
+                long value = signExtend(readRM(m.rm, 2), 16);
+                long product = value * (op == 0x69 ? (short) d.u16() : (byte) d.u8());
+                writeReg(m.reg, 2, product);
+                cf = of = product != signExtend(product, 16);
+            }
+            case 0x8F -> { // POP r/m16
+                ModRM m = decodeModRM(d);
+                if (m.reg != 0) {
+                    throw unsupported(op, at);
+                }
+                writeRM(m.rm, 2, pop());
+            }
+            case 0xA0, 0xA1 -> { // MOV AL/AX, moffs
+                int w = op == 0xA0 ? 1 : 2;
+                int address = d.u16();
+                writeReg(AX, w, w == 1 ? memory.read8(address) : memory.read16(address));
+            }
+            case 0xA2 -> memory.write8(d.u16(), (int) readReg(AX, 1)); // MOV moffs, AL
+            case 0xA3 -> memory.write16(d.u16(), (int) r[AX]);         // MOV moffs, AX
+            case 0xC9 -> { // LEAVE
+                r[SP] = r[BP];
+                r[BP] = pop();
+            }
+            case 0xF5 -> cf = !cf;  // CMC
+            case 0xF8 -> cf = false; // CLC
+            case 0xF9 -> cf = true;  // STC
             case 0xA8, 0xA9 -> {
                 int w = op == 0xA8 ? 1 : 2;
                 long imm = w == 1 ? d.u8() : d.u16();
@@ -489,10 +576,18 @@ public final class X86_16Cpu extends AbstractCpu {
                 int count = (op == 0xD0 || op == 0xD1) ? 1 : (int) (r[CX] & 0xFF);
                 writeRM(m.rm, w, shift(m.reg, w, readRM(m.rm, w), count));
             }
-            case 0xE2 -> { // LOOP rel8
+            case 0xE0, 0xE1, 0xE2, 0xE3 -> { // LOOPNE / LOOPE / LOOP / JCXZ
                 long rel = (byte) d.u8();
-                r[CX] = (r[CX] - 1) & MASK16;
-                pc = (r[CX] != 0 ? d.pos + rel : d.pos) & MASK16;
+                if (op != 0xE3) {
+                    r[CX] = (r[CX] - 1) & MASK16;
+                }
+                boolean take = switch (op) {
+                    case 0xE0 -> r[CX] != 0 && !zf;
+                    case 0xE1 -> r[CX] != 0 && zf;
+                    case 0xE2 -> r[CX] != 0;
+                    default -> r[CX] == 0;
+                };
+                pc = (take ? d.pos + rel : d.pos) & MASK16;
                 return;
             }
             case 0xE8 -> { // CALL rel16
@@ -528,40 +623,24 @@ public final class X86_16Cpu extends AbstractCpu {
                         writeRM(m.rm, w, result);
                     }
                     case 4 -> { // MUL
-                        long product = (value & mask) * (r[AX] & mask);
-                        r[AX] = product & mask;
-                        r[DX] = (product >>> (w * 8)) & mask;
-                        cf = of = r[DX] != 0;
+                        long product = value * readReg(AX, w);
+                        writeProduct(w, product);
+                        cf = of = (product >>> (w * 8)) != 0;
                     }
                     case 5 -> { // IMUL
-                        long product = signExtend(value, w * 8) * signExtend(r[AX] & mask, w * 8);
-                        r[AX] = product & mask;
-                        r[DX] = (product >> (w * 8)) & mask;
-                        long expected = signExtend(r[AX], w * 8);
-                        cf = of = product != expected;
+                        long product = signExtend(value, w * 8) * signExtend(readReg(AX, w), w * 8);
+                        writeProduct(w, product);
+                        cf = of = product != signExtend(product, w * 8);
                     }
-                    case 6 -> { // DIV
-                        long numerator = ((r[DX] & mask) << (w * 8)) | (r[AX] & mask);
-                        if (value == 0) {
-                            throw unsupported(op, at);
-                        }
-                        r[AX] = (numerator / value) & mask;
-                        r[DX] = (numerator % value) & mask;
-                    }
-                    case 7 -> { // IDIV
-                        long numerator = signExtend(((r[DX] & mask) << (w * 8)) | (r[AX] & mask), w * 16);
-                        long divisor = signExtend(value, w * 8);
-                        if (divisor == 0) {
-                            throw unsupported(op, at);
-                        }
-                        r[AX] = (numerator / divisor) & mask;
-                        r[DX] = (numerator % divisor) & mask;
-                    }
+                    case 6, 7 -> divide(w, value, m.reg == 7);
                     default -> throw unsupported(op, at);
                 }
             }
             case 0xFE -> { // INC/DEC r/m8
                 ModRM m = decodeModRM(d);
+                if (m.reg > 1) {
+                    throw illegal(op, at);
+                }
                 long value = readRM(m.rm, 1);
                 long result;
                 if (m.reg == 0) {

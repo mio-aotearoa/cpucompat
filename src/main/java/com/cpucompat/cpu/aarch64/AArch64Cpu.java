@@ -44,6 +44,9 @@ public final class AArch64Cpu extends AbstractCpu {
     private static final int K_RET = 22;
     private static final int K_SVC = 23;
     private static final int K_NOP = 24;
+    private static final int K_ADC = 25;
+    private static final int K_CCMP = 26;
+    private static final int K_DP1 = 27;
     private final long[] kindPc = new long[KIND_CACHE_SIZE];
     private final long[] kindVersion = new long[KIND_CACHE_SIZE];
     private final int[] kindWord = new int[KIND_CACHE_SIZE];
@@ -123,7 +126,7 @@ public final class AArch64Cpu extends AbstractCpu {
             flagC = bits == 64 ? Long.compareUnsigned(a, b) >= 0 : a >= b;
             flagV = (((a ^ b) & (a ^ result)) & sign) != 0;
         } else {
-            flagC = bits == 64 ? Long.compareUnsigned(result, a) >= 0 : (a + b) > mask;
+            flagC = bits == 64 ? Long.compareUnsigned(result, a) < 0 : (a + b) > mask;
             flagV = ((~(a ^ b) & (a ^ result)) & sign) != 0;
         }
     }
@@ -253,7 +256,16 @@ public final class AArch64Cpu extends AbstractCpu {
         if ((insn & 0x1FE0_0000L) == 0x1A80_0000L) {
             return K_CSEL;
         }
-        if ((insn & 0x1FE0_0000L) == 0x1AC0_0000L) {
+        if ((insn & 0x1FE0_FC00L) == 0x1A00_0000L) {
+            return K_ADC;
+        }
+        if ((insn & 0x3FE0_0410L) == 0x3A40_0000L) {
+            return K_CCMP;
+        }
+        if ((insn & 0x7FFF_0000L) == 0x5AC0_0000L) {
+            return K_DP1;
+        }
+        if ((insn & 0x7FE0_0000L) == 0x1AC0_0000L) {
             return K_DP2;
         }
         if ((insn & 0x7F00_0000L) == 0x1B00_0000L) {
@@ -295,7 +307,8 @@ public final class AArch64Cpu extends AbstractCpu {
         if ((insn & 0xFFE0_001FL) == 0xD400_0001L) {
             return K_SVC;
         }
-        if (insn == 0xD503_201FL) {
+        // Hints (NOP, YIELD, BTI, PAC*SP) and barriers have no effect on a single thread.
+        if ((insn & 0xFFFF_F01FL) == 0xD503_201FL || (insn & 0xFFFF_F01FL) == 0xD503_301FL) {
             return K_NOP;
         }
         return K_SLOW;
@@ -375,7 +388,7 @@ public final class AArch64Cpu extends AbstractCpu {
             int bigN = (int) ((insn >>> 22) & 1);
             int immr = (int) ((insn >>> 16) & 0x3F);
             int imms = (int) ((insn >>> 10) & 0x3F);
-            if (!sf && (bigN != 0 || (immr & 0x20) != 0 || (imms & 0x20) != 0)) {
+            if (!sf && bigN != 0) {
                 throw illegal(insn, at);
             }
             long[] masks = decodeBitMasks(bigN, imms, immr, true, sf);
@@ -530,9 +543,70 @@ public final class AArch64Cpu extends AbstractCpu {
             if (setFlags) {
                 setAddFlags(a, b, result, subtract, sf);
                 writeX(rd, result, sf);
-            } else {
+            } else if (extended) {
                 writeSp(rd, result, sf);
+            } else {
+                writeX(rd, result, sf); // Rd = 31 is XZR in the shifted register form
             }
+            pc = next;
+            return;
+            }
+            case K_ADC -> { // ADC / ADCS / SBC / SBCS
+            long a = readX(rn, sf);
+            long b = readX(rm, sf);
+            if ((insn & 0x4000_0000L) != 0) {
+                b = ~b & widthMask(sf);
+            }
+            long result = (a + b + (flagC ? 1 : 0)) & widthMask(sf);
+            if ((insn & 0x2000_0000L) != 0) {
+                int shift = sf ? 63 : 31;
+                flagC = ((((a & b) | ((a | b) & ~result)) >>> shift) & 1) != 0;
+                flagV = ((((a ^ result) & (b ^ result)) >>> shift) & 1) != 0;
+                flagN = ((result >>> shift) & 1) != 0;
+                flagZ = result == 0;
+            }
+            writeX(rd, result, sf);
+            pc = next;
+            return;
+            }
+            case K_CCMP -> { // CCMN / CCMP, register or immediate
+            if (conditionHolds((int) ((insn >>> 12) & 0xF))) {
+                boolean subtract = (insn & 0x4000_0000L) != 0;
+                long a = readX(rn, sf);
+                long b = (insn & 0x800) != 0 ? rm : readX(rm, sf);
+                setAddFlags(a, b, subtract ? a - b : a + b, subtract, sf);
+            } else {
+                flagN = (insn & 8) != 0;
+                flagZ = (insn & 4) != 0;
+                flagC = (insn & 2) != 0;
+                flagV = (insn & 1) != 0;
+            }
+            pc = next;
+            return;
+            }
+            case K_DP1 -> {
+            long value = readX(rn, sf);
+            int opcode = (int) ((insn >>> 10) & 0x3F);
+            long result;
+            switch (opcode) {
+                case 0 -> result = sf ? Long.reverse(value) : Integer.reverse((int) value); // RBIT
+                case 1 -> result = ((value >>> 8) & 0x00FF_00FF_00FF_00FFL)
+                        | ((value & 0x00FF_00FF_00FF_00FFL) << 8);                          // REV16
+                case 2 -> result = sf ? Long.rotateLeft(Long.reverseBytes(value), 32)
+                        : Integer.reverseBytes((int) value);                                // REV32 / REV
+                case 3 -> {                                                                 // REV
+                    if (!sf) {
+                        throw illegal(insn, at);
+                    }
+                    result = Long.reverseBytes(value);
+                }
+                case 4 -> result = sf ? Long.numberOfLeadingZeros(value)
+                        : Integer.numberOfLeadingZeros((int) value);                        // CLZ
+                case 5 -> result = sf ? Long.numberOfLeadingZeros(value ^ (value >> 63)) - 1
+                        : Integer.numberOfLeadingZeros((int) value ^ ((int) value >> 31)) - 1; // CLS
+                default -> throw unsupported(insn, at);
+            }
+            writeX(rd, result, sf);
             pc = next;
             return;
             }
@@ -621,7 +695,7 @@ public final class AArch64Cpu extends AbstractCpu {
             int mode = (int) ((insn >>> 23) & 7);
             boolean load = (insn & 0x0040_0000L) != 0;
             int rt2 = (int) ((insn >>> 10) & 31);
-            if (mode > 3 || (!vectorPair && opc == 3)) {
+            if (mode > 3 || (!vectorPair && (opc == 3 || (opc == 1 && !load)))) { // STGP is not supported
                 throw unsupported(insn, at);
             }
             if (vectorPair) {
@@ -725,6 +799,9 @@ public final class AArch64Cpu extends AbstractCpu {
                 pc = next;
                 return;
             }
+            if ((insn & 0x0020_0000L) != 0) { // LSE atomics and LDRAA/LDRAB
+                throw unsupported(insn, at);
+            }
             long imm9 = sx((insn >>> 12) & 0x1FF, 9);
             long address = mode == 1 ? base : base + imm9;
             loadOrStore(insn, at, size, opc, rd, address);
@@ -793,9 +870,14 @@ public final class AArch64Cpu extends AbstractCpu {
             return;
             }
             case K_SVC -> {
-            long result = syscalls.dispatch(Arch.AARCH64, readX(8, true),
+            boolean darwin = syscalls.isDarwin();
+            long result = syscalls.dispatch(Arch.AARCH64, readX(darwin ? 16 : 8, true),
                     readX(0, true), readX(1, true), readX(2, true), readX(3, true),
                     readX(4, true), readX(5, true));
+            if (darwin) { // Darwin flags errors in C and returns a positive errno
+                flagC = SyscallHandler.isError(result);
+                result = flagC ? -result : result;
+            }
             writeX(0, result, true);
             pc = next;
             return;

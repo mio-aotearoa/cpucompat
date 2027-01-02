@@ -6,6 +6,7 @@ package com.cpucompat.cpu.pi32v2;
 import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
+import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -68,7 +69,7 @@ public final class Pi32V2Cpu extends AbstractCpu {
 
     private static int sxi(long value, int bits) {
         int shift = 32 - bits;
-        return (int) (((value & 0xFFFF_FFFFL) << shift) >> shift);
+        return ((int) value << shift) >> shift;
     }
 
     private void setAddFlags(int a, int b, int result) {
@@ -85,6 +86,55 @@ public final class Pi32V2Cpu extends AbstractCpu {
         boolean c = Integer.compareUnsigned(a, b) >= 0;
         boolean v = ((a ^ b) & (a ^ result)) < 0;
         psr = (psr & ~0xF) | (n ? 8 : 0) | (z ? 4 : 0) | (c ? 2 : 0) | (v ? 1 : 0);
+    }
+
+    /** Writes a logic or multiply result: N and Z follow it, C and V are kept. */
+    private void writeLogic(int reg, int value) {
+        r[reg] = value;
+        setNz(value);
+    }
+
+    private void setNz(int value) {
+        psr = (psr & ~0xC) | (value < 0 ? 8 : 0) | (value == 0 ? 4 : 0);
+    }
+
+    private void setC(boolean value) {
+        psr = (psr & ~2) | (value ? 2 : 0);
+    }
+
+    // Shift counts of 32 and above act as 32. C receives the last bit shifted out
+    // and is kept when the count is 0; V is always kept.
+
+    private int shiftLeft(int value, int count) {
+        int n = Math.min(count, 32);
+        long shifted = (value & 0xFFFF_FFFFL) << n;
+        if (n != 0) {
+            setC((shifted & 0x1_0000_0000L) != 0);
+        }
+        setNz((int) shifted);
+        return (int) shifted;
+    }
+
+    private int shiftLeftSaturating(int value, int count) {
+        long exact = (long) value << Math.min(count, 32);
+        int plain = shiftLeft(value, count);
+        if (exact == plain) {
+            return plain;
+        }
+        int limit = value < 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE;
+        setNz(limit);
+        return limit;
+    }
+
+    private int shiftRight(int value, int count, boolean arithmetic) {
+        int n = Math.min(count, 32);
+        long wide = arithmetic ? value : value & 0xFFFF_FFFFL;
+        if (n != 0) {
+            setC(((wide >> (n - 1)) & 1) != 0);
+        }
+        int result = (int) (wide >> n);
+        setNz(result);
+        return result;
     }
 
     private boolean signedLess() {
@@ -117,16 +167,16 @@ public final class Pi32V2Cpu extends AbstractCpu {
             case SR_PSR -> psr;
             case SR_SP -> sp;
             case SR_PC -> (int) pc;
-            default -> 0;
+            default -> throw new CpuException("unsupported pi32v2 special register " + index);
         };
     }
 
     private void writeSr(int index, int value) {
         switch (index) {
-            case SR_RETS -> rets = value;
+            case SR_RETS -> rets = value & 0x07FF_FFFE; // hardware keeps bits 26..1
             case SR_PSR -> psr = value;
             case SR_SP -> sp = value;
-            default -> { }
+            default -> throw new CpuException("unsupported pi32v2 special register " + index);
         }
     }
 
@@ -177,7 +227,9 @@ public final class Pi32V2Cpu extends AbstractCpu {
 
         if (length == 2) {
             // Exact 16-bit opcodes first.
-            if (w0 == 0x0021) { // syscall
+            if (w0 == 0x0000) { // nop
+                // no effect
+            } else if (w0 == 0x0021) { // syscall
                 long result = syscalls.dispatch(Arch.PI32V2, r[0] & 0xFFFF_FFFFL,
                         r[1] & 0xFFFF_FFFFL, r[2] & 0xFFFF_FFFFL, r[3] & 0xFFFF_FFFFL,
                         r[4] & 0xFFFF_FFFFL, 0, 0);
@@ -233,7 +285,7 @@ public final class Pi32V2Cpu extends AbstractCpu {
                 setAddFlags(r[d], r[s], result);
                 r[d] = result;
             } else if ((w0 & 0xFF00) == 0x1B00) { // mul.rr
-                write(w0 & 15, r[w0 & 15] * r[(w0 >> 4) & 15]);
+                writeLogic(w0 & 15, r[w0 & 15] * r[(w0 >> 4) & 15]);
             } else if ((w0 & 0xFE00) == 0x1C00) { // add.rrr
                 int d = w0 & 7;
                 int a = (w0 >> 4) & 7;
@@ -250,37 +302,40 @@ public final class Pi32V2Cpu extends AbstractCpu {
                 r[d] = result;
             } else if ((w0 & 0xFF88) == 0x1980) { // and.rr
                 int d = w0 & 7;
-                write(d, r[d] & r[(w0 >> 4) & 7]);
+                writeLogic(d, r[d] & r[(w0 >> 4) & 7]);
             } else if ((w0 & 0xFF88) == 0x1900) { // or.rr
                 int d = w0 & 7;
-                write(d, r[d] | r[(w0 >> 4) & 7]);
+                writeLogic(d, r[d] | r[(w0 >> 4) & 7]);
             } else if ((w0 & 0xFF88) == 0x1908) { // xor.rr
                 int d = w0 & 7;
-                write(d, r[d] ^ r[(w0 >> 4) & 7]);
+                writeLogic(d, r[d] ^ r[(w0 >> 4) & 7]);
             } else if ((w0 & 0xFF88) == 0x1A00) { // lsl.rr
                 int d = w0 & 7;
-                write(d, r[d] << (r[(w0 >> 4) & 7] & 31));
+                write(d, shiftLeft(r[d], r[(w0 >> 4) & 7] & 0xFF));
             } else if ((w0 & 0xFF88) == 0x1A80) { // lsr.rr
                 int d = w0 & 7;
-                write(d, r[d] >>> (r[(w0 >> 4) & 7] & 31));
-            } else if ((w0 & 0xFF88) == 0x1A08) { // shl3.rr (approx: asr by top bit)
+                write(d, shiftRight(r[d], r[(w0 >> 4) & 7] & 0xFF, false));
+            } else if ((w0 & 0xFF88) == 0x1A08) { // shl3.rr, saturating
                 int d = w0 & 7;
-                write(d, r[d] >> (r[(w0 >> 4) & 7] & 31));
+                write(d, shiftLeftSaturating(r[d], r[(w0 >> 4) & 7] & 0xFF));
+            } else if ((w0 & 0xFF88) == 0x1A88) { // asr.rr
+                int d = w0 & 7;
+                write(d, shiftRight(r[d], r[(w0 >> 4) & 7] & 0xFF, true));
             } else if ((w0 & 0xE088) == 0xA000) { // lsl.rri
                 int d = w0 & 7;
                 int s = (w0 >> 4) & 7;
                 int n = (w0 >> 8) & 0x1F;
-                write(d, n == 0 ? 0 : (r[s] << n));
+                write(d, shiftLeft(r[s], n == 0 ? 32 : n));
             } else if ((w0 & 0xE088) == 0xA080) { // lsr.rri
                 int d = w0 & 7;
                 int s = (w0 >> 4) & 7;
                 int n = (w0 >> 8) & 0x1F;
-                write(d, n == 0 ? 0 : (r[s] >>> n));
+                write(d, shiftRight(r[s], n == 0 ? 32 : n, false));
             } else if ((w0 & 0xE088) == 0xA088) { // asr.rri
                 int d = w0 & 7;
                 int s = (w0 >> 4) & 7;
                 int n = (w0 >> 8) & 0x1F;
-                write(d, n == 0 ? (r[s] < 0 ? -1 : 0) : (r[s] >> n));
+                write(d, shiftRight(r[s], n == 0 ? 32 : n, true));
             } else if ((w0 & 0xE088) == 0x8008) { // add.rri
                 int d = w0 & 7;
                 int s = (w0 >> 4) & 7;
@@ -340,8 +395,6 @@ public final class Pi32V2Cpu extends AbstractCpu {
                 int off = sxi((w0 >> 8) & 0x1F, 5) * 2;
                 int b = (w0 >> 4) & 7;
                 memory.write16((r[b] + off) & 0xFFFF_FFFFL, r[w0 & 7]);
-            } else if ((w0 & 0xFF00) == 0x1600) { // mov.rr
-                write(w0 & 15, r[(w0 >> 4) & 15]);
             } else {
                 throw unsupported(w0, at);
             }

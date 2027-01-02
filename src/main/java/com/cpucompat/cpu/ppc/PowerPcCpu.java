@@ -23,6 +23,7 @@ public final class PowerPcCpu extends AbstractCpu {
     private static final int LR = 8;
     private static final int CTR = 9;
     private static final long CA = 0x2000_0000L;
+    private static final long CR0_SO = 0x1000_0000L;
 
     private final long[] r = new long[32];
     private final InstructionCache insnCache = new InstructionCache();
@@ -153,13 +154,13 @@ public final class PowerPcCpu extends AbstractCpu {
                 int rt = (int) ((insn >>> 21) & 31);
                 int raField = (int) ((insn >>> 16) & 31);
                 long imm = sx(insn & 0xFFFF, 16);
-                r[rt] = (ra(raField) * imm) & MASK;
+                r[rt] = (r[raField] * imm) & MASK;
             }
             case 8 -> { // subfic
                 int rt = (int) ((insn >>> 21) & 31);
                 int raField = (int) ((insn >>> 16) & 31);
                 long imm = sx(insn & 0xFFFF, 16);
-                long a = ra(raField);
+                long a = r[raField];
                 r[rt] = (imm - a) & MASK;
                 setCarry(Long.compareUnsigned(imm & MASK, a) >= 0);
             }
@@ -167,19 +168,19 @@ public final class PowerPcCpu extends AbstractCpu {
                 int bf = (int) ((insn >>> 23) & 7);
                 int raField = (int) ((insn >>> 16) & 31);
                 long imm = insn & 0xFFFF;
-                setCrCompare(bf, ra(raField), imm, true);
+                setCrCompare(bf, r[raField], imm, true);
             }
             case 11 -> { // cmpi
                 int bf = (int) ((insn >>> 23) & 7);
                 int raField = (int) ((insn >>> 16) & 31);
                 long imm = sx(insn & 0xFFFF, 16);
-                setCrCompare(bf, ra(raField), imm, false);
+                setCrCompare(bf, r[raField], imm, false);
             }
             case 12, 13 -> { // addic / addic.
                 int rt = (int) ((insn >>> 21) & 31);
                 int raField = (int) ((insn >>> 16) & 31);
                 long imm = sx(insn & 0xFFFF, 16);
-                long sum = ra(raField) + imm;
+                long sum = r[raField] + (imm & MASK);
                 r[rt] = sum & MASK;
                 setCarry(sum > MASK);
                 if (op == 13) {
@@ -214,7 +215,13 @@ public final class PowerPcCpu extends AbstractCpu {
             case 17 -> { // sc
                 long result = syscalls.dispatch(Arch.PPC32, r[0] & MASK,
                         r[3], r[4], r[5], r[6], r[7], r[8]);
-                r[3] = result & MASK;
+                if (SyscallHandler.isError(result)) { // CR0.SO flags a positive errno
+                    r[3] = -result;
+                    cr |= CR0_SO;
+                } else {
+                    r[3] = result & MASK;
+                    cr &= ~CR0_SO;
+                }
             }
             case 18 -> { // b / bl
                 long offset = sx(insn & 0x03FF_FFFC, 26);
@@ -375,6 +382,20 @@ public final class PowerPcCpu extends AbstractCpu {
                 memory.write16BE(address, (int) r[rs]);
                 if (raField != 0) r[raField] = address;
             }
+            case 46 -> { // lmw
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = ra(raField) + sx(insn & 0xFFFF, 16);
+                for (int reg = (int) ((insn >>> 21) & 31); reg < 32; reg++, address += 4) {
+                    r[reg] = memory.read32BE(address & MASK);
+                }
+            }
+            case 47 -> { // stmw
+                int raField = (int) ((insn >>> 16) & 31);
+                long address = ra(raField) + sx(insn & 0xFFFF, 16);
+                for (int reg = (int) ((insn >>> 21) & 31); reg < 32; reg++, address += 4) {
+                    memory.write32BE(address & MASK, r[reg]);
+                }
+            }
             case 48 -> { // lfs
                 int rt = (int) ((insn >>> 21) & 31);
                 int raField = (int) ((insn >>> 16) & 31);
@@ -417,7 +438,10 @@ public final class PowerPcCpu extends AbstractCpu {
             cr = (cr & ~(0xFL << dstShift)) | (field << dstShift);
             return;
         }
-        if (xoField == 33 || xoField == 193 || xoField == 225 || xoField == 257
+        if (xoField == 150) { // isync
+            return;
+        }
+        if (xoField == 33 || xoField == 129 || xoField == 193 || xoField == 225 || xoField == 257
                 || xoField == 289 || xoField == 417 || xoField == 449) { // CR logical
             int bt = (int) ((insn >>> 21) & 0x1F);
             int ba = (int) ((insn >>> 16) & 0x1F);
@@ -426,12 +450,13 @@ public final class PowerPcCpu extends AbstractCpu {
             boolean b = crBit(bb);
             boolean result = switch (xoField) {
                 case 33 -> !(a | b);          // crnor
+                case 129 -> a & !b;           // crandc
                 case 193 -> a ^ b;            // crxor
                 case 225 -> !(a & b);         // crnand
                 case 257 -> a & b;            // crand
                 case 289 -> !(a ^ b);         // creqv
                 case 417 -> a | !b;           // crorc
-                default -> !a | b;            // crandc
+                default -> a | b;             // cror
             };
             int shift = 31 - bt;
             cr = (cr & ~(1L << shift)) | (result ? (1L << shift) : 0);
@@ -440,7 +465,7 @@ public final class PowerPcCpu extends AbstractCpu {
         if (xoField == 16 || xoField == 528) { // bclr / bcctr
             long target = xoField == 528 ? ctr : lr;
             if (branchCondition(bo, bi)) {
-                pc = target & MASK;
+                pc = target & MASK & ~3L;
             }
             if ((insn & 1) != 0) {
                 lr = (at + 4) & MASK;
@@ -494,6 +519,18 @@ public final class PowerPcCpu extends AbstractCpu {
                 setCarry(sum > MASK);
                 if (rc) setCrField(0, r[rt], 32);
             }
+            case 234 -> { // addme
+                long sum = r[raField] + MASK + (carry() ? 1 : 0);
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
+            case 232 -> { // subfme
+                long sum = (~r[raField] & MASK) + MASK + (carry() ? 1 : 0);
+                r[rt] = sum & MASK;
+                setCarry(sum > MASK);
+                if (rc) setCrField(0, r[rt], 32);
+            }
             case 200 -> { // subfze
                 long a = r[raField] & MASK;
                 long borrow = carry() ? 0 : 1;
@@ -541,7 +578,7 @@ public final class PowerPcCpu extends AbstractCpu {
                 if (rc) setCrField(0, r[raField], 32);
             }
             case 412 -> { // orc
-                r[raField] = r[rt] | ~r[rb];
+                r[raField] = (r[rt] | ~r[rb]) & MASK;
                 if (rc) setCrField(0, r[raField], 32);
             }
             case 444 -> { // or
@@ -565,14 +602,16 @@ public final class PowerPcCpu extends AbstractCpu {
             case 792 -> { // sraw
                 int count = (int) (r[rb] & 63);
                 int v = (int) r[rt];
-                r[raField] = (count >= 32 ? (v >> 31) : (v >> count)) & MASK;
+                long shifted = (long) v >> count;
+                setCarry(v < 0 && (shifted << count) != v);
+                r[raField] = shifted & MASK;
                 if (rc) setCrField(0, r[raField], 32);
             }
             case 824 -> { // srawi
                 int count = (int) ((insn >>> 11) & 31);
                 int v = (int) r[rt];
                 r[raField] = (v >> count) & MASK;
-                setCarry(count != 0 && v < 0);
+                setCarry(v < 0 && ((v >> count) << count) != v);
                 if (rc) setCrField(0, r[raField], 32);
             }
             case 235 -> { // mullw
@@ -710,7 +749,7 @@ public final class PowerPcCpu extends AbstractCpu {
                 int v = (int) r[rt];
                 memory.write16BE(address, ((v & 0xFF) << 8) | ((v >>> 8) & 0xFF));
             }
-            case 598, 150, 854 -> { // sync / isync / eieio
+            case 598, 854 -> { // sync / eieio
                 // no-op
             }
             case 954 -> { // extsb
