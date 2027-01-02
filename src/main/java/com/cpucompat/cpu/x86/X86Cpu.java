@@ -6,9 +6,13 @@ package com.cpucompat.cpu.x86;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
+import com.cpucompat.cpu.RegionInstruction;
+import com.cpucompat.cpu.RegionRunner;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.CompilerDirectives.CompilationFinal;
+import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
 import com.oracle.truffle.api.HostCompilerDirectives;
 import java.math.BigInteger;
 
@@ -161,27 +165,37 @@ public final class X86Cpu extends AbstractCpu {
     private static final int STRING_CHUNK = 4096;
 
     /** Parsed operand and operation for one cached x86 instruction site. */
-    private static final class Decoded {
-        long address;
+    private static final class Decoded extends RegionInstruction {
+        // Only instances made for a region use the fields of the superclass. They are
+        // never changed after decoding, so compiled code may treat all fields as constants.
+        Decoded() {
+            super(0, 0, 0);
+        }
+
+        Decoded(long address, long next, int traits) {
+            super(address, next, traits);
+        }
+
+        long siteAddress;
         long version;
-        int kind;
-        int width;
-        int reg;
-        int rmReg;
-        int aluOp;
-        long imm;
-        long nextPc;
-        int base;
-        int index;
-        int scale;
-        long disp;
-        long addrMask;
-        boolean hasMem;
-        boolean hasBase;
-        boolean hasIndex;
-        boolean ripRelative;
-        boolean addr32;
-        boolean rexPresentByte;
+        @CompilationFinal int kind;
+        @CompilationFinal int width;
+        @CompilationFinal int reg;
+        @CompilationFinal int rmReg;
+        @CompilationFinal int aluOp;
+        @CompilationFinal long imm;
+        @CompilationFinal long nextPc;
+        @CompilationFinal int base;
+        @CompilationFinal int index;
+        @CompilationFinal int scale;
+        @CompilationFinal long disp;
+        @CompilationFinal long addrMask;
+        @CompilationFinal boolean hasMem;
+        @CompilationFinal boolean hasBase;
+        @CompilationFinal boolean hasIndex;
+        @CompilationFinal boolean ripRelative;
+        @CompilationFinal boolean addr32;
+        @CompilationFinal boolean rexPresentByte;
         boolean writesMemory;
     }
 
@@ -2023,6 +2037,11 @@ public final class X86Cpu extends AbstractCpu {
             regs[RDX] = signed ? low % divisor : Long.remainderUnsigned(low, divisor);
             return;
         }
+        divide128(divisor, signed);
+    }
+
+    @TruffleBoundary
+    private void divide128(long divisor, boolean signed) {
         BigInteger q;
         BigInteger r;
         if (signed) {
@@ -2067,6 +2086,39 @@ public final class X86Cpu extends AbstractCpu {
         };
     }
 
+    @Override
+    public long pcMask() {
+        return mode32 ? MASK32 : -1L;
+    }
+
+    @Override
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        Decoded probe = new Decoded();
+        try {
+            decodeInstruction(at, probe);
+        } catch (MemoryFault fault) {
+            return null; // the interpreter reports it
+        }
+        if (probe.kind == K_FALLBACK || probe.kind == K_SYSCALL || probe.kind == K_INT80) {
+            return null;
+        }
+        int traits = (isBlockTerminator(probe.kind) || probe.kind == K_JCC_REL ? RegionInstruction.BRANCH : 0)
+                | (writesMemory(probe) ? RegionInstruction.STORE : 0);
+        Decoded decoded = new Decoded(at, probe.nextPc & pcMask(), traits);
+        decodeInstruction(at, decoded);
+        return decoded;
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        executeDecoded((Decoded) instruction);
+    }
+
     private Block buildBlock(long at, long codeVersion) {
         Block b = new Block();
         b.start = at;
@@ -2108,11 +2160,23 @@ public final class X86Cpu extends AbstractCpu {
         long steps = 0;
         Block lastBlock = null;
         long lastGeneration = -1;
+        RegionRunner regions = regions();
+        long lastAt = Long.MIN_VALUE;
         while (!halted()) {
             if (maxSteps > 0 && steps >= maxSteps) {
                 return -1;
             }
             long at = mode32 ? pc & MASK32 : pc;
+            if (regions != null && at <= lastAt) { // a backward jump may close a loop
+                lastAt = Long.MIN_VALUE;
+                long executed = regions.run(maxSteps > 0 ? maxSteps - steps : Long.MAX_VALUE);
+                if (executed > 0) {
+                    steps += executed;
+                    lastBlock = null;
+                    continue;
+                }
+            }
+            lastAt = at;
             long generation = memory.codeGeneration();
             Block b = null;
             if (lastBlock != null && generation == lastGeneration) {
@@ -2180,7 +2244,7 @@ public final class X86Cpu extends AbstractCpu {
         if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
             int slot = (int) (at >>> 1) & (DECODE_CACHE_SIZE - 1);
             Decoded e = decodeCache[slot];
-            if (e != null && e.address == at && e.version == codeVersion) {
+            if (e != null && e.siteAddress == at && e.version == codeVersion) {
                 if (e.kind == K_FALLBACK) {
                     stepGeneric(at);
                 } else {
@@ -2193,7 +2257,7 @@ public final class X86Cpu extends AbstractCpu {
                 decodeCache[slot] = e;
             }
             decodeInstruction(at, e);
-            e.address = at;
+            e.siteAddress = at;
             e.version = codeVersion;
             if (e.kind == K_FALLBACK) {
                 stepGeneric(at);

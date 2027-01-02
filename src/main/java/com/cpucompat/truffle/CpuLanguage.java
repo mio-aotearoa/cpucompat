@@ -15,6 +15,7 @@ import com.oracle.truffle.api.frame.VirtualFrame;
 import com.oracle.truffle.api.nodes.Node;
 import com.oracle.truffle.api.nodes.RootNode;
 import com.oracle.truffle.api.source.Source;
+import java.util.Locale;
 import org.graalvm.options.OptionCategory;
 import org.graalvm.options.OptionKey;
 import org.graalvm.options.OptionStability;
@@ -52,6 +53,28 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
             stability = OptionStability.STABLE)
     public static final OptionKey<String> GuestEnv = new OptionKey<>("");
 
+    /** Values of the option {@code cpucompat.Regions}. */
+    public enum RegionMode {
+        AUTO, TRUE, FALSE;
+
+        @Override
+        public String toString() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    @Option(name = "Regions",
+            help = "Compile hot guest code with Truffle: auto (if the runtime can compile), true or false.",
+            category = OptionCategory.EXPERT,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<RegionMode> Regions = new OptionKey<>(RegionMode.AUTO);
+
+    @Option(name = "RegionThreshold",
+            help = "Backward jumps to an address before the code there is recorded as a region.",
+            category = OptionCategory.EXPERT,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<Integer> RegionThreshold = new OptionKey<>(200);
+
     public CpuLanguage() {
     }
 
@@ -66,7 +89,7 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
 
     @Override
     protected CpuContext createContext(Env env) {
-        return new CpuContext(env);
+        return new CpuContext(this, env);
     }
 
     @Override

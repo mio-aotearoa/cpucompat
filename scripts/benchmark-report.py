@@ -43,6 +43,11 @@ ARCH_FLAGS = {
     "riscv64": ["-target", "riscv64-linux-musl", "-mcpu=generic_rv64+m", "-mabi=lp64"],
     "riscv32": ["-target", "riscv32-linux-musl", "-mcpu=generic_rv32+m", "-mabi=ilp32"],
     "ppc": ["-target", "powerpc-linux-musl", "-mcpu=ppc"],
+    "ppc64": ["-target", "powerpc64-linux-musl", "-mcpu=ppc64-altivec"],
+    "ppc64le": [
+        "-target", "powerpc64le-linux-musl",
+        "-mcpu=ppc64le-altivec-vsx-power8_altivec-power8_vector-direct_move-crypto",
+    ],
 }
 
 CRC_RE = re.compile(r"crcfinal\s*:\s*(0x[0-9a-fA-F]+)")

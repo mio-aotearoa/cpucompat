@@ -7,6 +7,7 @@ import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
@@ -51,10 +52,43 @@ public final class RiscvCpu extends AbstractCpu {
     }
 
     @Override
-    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    /** Traits of a RISC-V instruction, or -1 if it must be interpreted. */
+    static int regionTraits(long insn) {
+        return switch ((int) (insn & 0x7F)) {
+            case 0x63, 0x67, 0x6F -> RegionInstruction.BRANCH;
+            case 0x23 -> RegionInstruction.STORE;
+            case 0x73 -> -1; // system instructions are interpreted
+            default -> 0;
+        };
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = memory.read32(at);
+        int traits = regionTraits(insn);
+        if (traits < 0) {
+            return null;
+        }
+        return new RegionInstruction.Word(at, at + 4, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        execute(instruction.address, ((RegionInstruction.Word) instruction).word);
+    }
+
+    @Override
     public void step() {
         long at = pc;
-        long insn = insnCache.fetch32(memory, at);
+        execute(at, insnCache.fetch32(memory, at));
+    }
+
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    private void execute(long at, long insn) {
         long next = at + 4;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;

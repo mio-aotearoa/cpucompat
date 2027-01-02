@@ -6,8 +6,10 @@ package com.cpucompat.cpu.aarch64;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.nodes.ExplodeLoop;
 
 /**
  * A64 interpreter. It covers the commonly generated integer instruction
@@ -197,6 +199,7 @@ public final class AArch64Cpu extends AbstractCpu {
      * Implements the AArch64 DecodeBitMasks function. Returns {wmask, tmask}
      * or null for an invalid encoding.
      */
+    @ExplodeLoop
     private static long[] decodeBitMasks(int bigN, int imms, int immr, boolean immediate, boolean sf) {
         int highest = (bigN << 6) | ((~imms) & 0x3F);
         if (highest == 0) {
@@ -337,6 +340,39 @@ public final class AArch64Cpu extends AbstractCpu {
             insn = memory.read32(at);
             kind = classify(insn);
         }
+        execute(kind, at, insn);
+    }
+
+    @Override
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = memory.read32(at);
+        int traits;
+        switch (classify(insn)) {
+            case K_B, K_BCOND, K_CBZ, K_TBZ, K_BR, K_BLR, K_RET -> traits = RegionInstruction.BRANCH;
+            case K_PAIR -> traits = (insn & 0x0040_0000L) == 0 ? RegionInstruction.STORE : 0;
+            case K_LOADSTORE_IMM, K_LOADSTORE_UNSCALED -> // vector forms encode stores differently
+                    traits = (insn & 0x00C0_0000L) == 0 || (insn & 0x0400_0000L) != 0
+                            ? RegionInstruction.STORE : 0;
+            case K_SVC, K_SLOW -> {
+                return null;
+            }
+            default -> traits = 0;
+        }
+        return new RegionInstruction.Word(at, at + 4, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        long insn = ((RegionInstruction.Word) instruction).word;
+        execute(classify(insn), instruction.address, insn);
+    }
+
+    private void execute(int kind, long at, long insn) {
         long next = at + 4;
         boolean sf = (insn & 0x8000_0000L) != 0;
         int rd = (int) (insn & 31);

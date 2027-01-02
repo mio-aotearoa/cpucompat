@@ -3,9 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.memory;
 
-import java.lang.invoke.MethodHandles;
-import java.lang.invoke.VarHandle;
-import java.nio.ByteOrder;
+import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
+import com.oracle.truffle.api.memory.ByteArraySupport;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -17,12 +16,8 @@ public final class Memory {
     public static final int PAGE_SHIFT = 12;
     public static final int PAGE_SIZE = 1 << PAGE_SHIFT;
     public static final long PAGE_MASK = PAGE_SIZE - 1;
-    private static final VarHandle SHORT_LE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle INT_LE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle LONG_LE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.LITTLE_ENDIAN);
-    private static final VarHandle SHORT_BE = MethodHandles.byteArrayViewVarHandle(short[].class, ByteOrder.BIG_ENDIAN);
-    private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
-    private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
+    private static final ByteArraySupport LITTLE = ByteArraySupport.littleEndian();
+    private static final ByteArraySupport BIG = ByteArraySupport.bigEndian();
 
     /** Upper bound on mapped bytes, so a guest cannot exhaust the host heap. */
     public static final long MAX_MAPPED_BYTES =
@@ -31,23 +26,21 @@ public final class Memory {
 
     private final Map<Long, byte[]> pages = new HashMap<>();
     private final Map<Long, Long> executablePageVersions = new HashMap<>();
-    private static final int PAGE_CACHE_SIZE = 1024;
-    private final long[] cachedPageNumbers = new long[PAGE_CACHE_SIZE];
-    private final byte[][] cachedPages = new byte[PAGE_CACHE_SIZE][];
-    private long hotPageNumber = Long.MIN_VALUE;
-    private byte[] hotPage;
-    private static final int EXEC_CACHE_SIZE = 1024;
-    private final long[] cachedExecPageNumbers = new long[EXEC_CACHE_SIZE];
-    private final long[] cachedExecVersions = new long[EXEC_CACHE_SIZE];
-    private long badNonExecutableWritePage = Long.MIN_VALUE;
+    // Direct-mapped software TLBs. The write table only holds non-executable pages, so a
+    // hit needs no code version update and every write to code takes the slow path.
+    private static final int TLB_SIZE = 1024;
+    private final long[] readPageNumbers = new long[TLB_SIZE];
+    private final byte[][] readPages = new byte[TLB_SIZE][];
+    private final long[] writePageNumbers = new long[TLB_SIZE];
+    private final byte[][] writePages = new byte[TLB_SIZE][];
+    private final long[] cachedExecPageNumbers = new long[TLB_SIZE];
+    private final long[] cachedExecVersions = new long[TLB_SIZE];
     private long codeGeneration;
-    private static final int NON_EXEC_CACHE_SIZE = 64;
-    private final long[] nonExecutableWritePages = new long[NON_EXEC_CACHE_SIZE];
 
     public Memory() {
-        java.util.Arrays.fill(cachedPageNumbers, Long.MIN_VALUE);
+        java.util.Arrays.fill(readPageNumbers, Long.MIN_VALUE);
+        java.util.Arrays.fill(writePageNumbers, Long.MIN_VALUE);
         java.util.Arrays.fill(cachedExecPageNumbers, Long.MIN_VALUE);
-        java.util.Arrays.fill(nonExecutableWritePages, Long.MIN_VALUE);
     }
 
     public static long alignDown(long value) {
@@ -99,11 +92,10 @@ public final class Memory {
         long done = 0;
         while (done < size) {
             long current = start + done;
-            byte[] p = page(current, true, 1);
+            byte[] p = writePage(current, 1);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = (int) Math.min(size - done, PAGE_SIZE - inPage);
             java.util.Arrays.fill(p, inPage, inPage + chunk, (byte) 0);
-            bumpCodeVersion(current);
             done += chunk;
         }
     }
@@ -114,9 +106,9 @@ public final class Memory {
         long last = (start + size - 1) >>> PAGE_SHIFT;
         for (long page = first; ; page++) {
             executablePageVersions.putIfAbsent(page, 0L);
-            nonExecutableWritePages[(int) page & (NON_EXEC_CACHE_SIZE - 1)] = Long.MIN_VALUE;
-            if (page == badNonExecutableWritePage) {
-                badNonExecutableWritePage = Long.MIN_VALUE;
+            int slot = (int) page & (TLB_SIZE - 1);
+            if (writePageNumbers[slot] == page) {
+                writePageNumbers[slot] = Long.MIN_VALUE;
             }
             if (page == last) break;
         }
@@ -128,7 +120,7 @@ public final class Memory {
 
     public long codeVersion(long address) {
         long page = address >>> PAGE_SHIFT;
-        int slot = (int) page & (EXEC_CACHE_SIZE - 1);
+        int slot = (int) page & (TLB_SIZE - 1);
         if (cachedExecPageNumbers[slot] == page) {
             return cachedExecVersions[slot];
         }
@@ -141,46 +133,88 @@ public final class Memory {
         return version;
     }
 
-    private byte[] page(long address, boolean write, int size) {
-        long pageNumber = address >>> PAGE_SHIFT;
-        if (pageNumber == hotPageNumber) {
-            return hotPage;
+    private byte[] readPage(long address, int size) {
+        long page = address >>> PAGE_SHIFT;
+        int slot = (int) page & (TLB_SIZE - 1);
+        if (readPageNumbers[slot] == page) {
+            return readPages[slot];
         }
-        int slot = (int) pageNumber & (PAGE_CACHE_SIZE - 1);
-        byte[] page = cachedPageNumbers[slot] == pageNumber ? cachedPages[slot] : null;
-        if (page == null) {
-            page = pages.get(pageNumber);
-            if (page != null) {
-                cachedPageNumbers[slot] = pageNumber;
-                cachedPages[slot] = page;
-            }
+        return readPageSlow(address, size);
+    }
+
+    /** Returns the page for a write and, if it holds code, marks the code as changed. */
+    private byte[] writePage(long address, int size) {
+        long page = address >>> PAGE_SHIFT;
+        int slot = (int) page & (TLB_SIZE - 1);
+        if (writePageNumbers[slot] == page) {
+            return writePages[slot];
         }
-        if (page == null) {
-            throw new MemoryFault(address, write, size);
+        return writePageSlow(address, size);
+    }
+
+    @TruffleBoundary
+    private byte[] readPageSlow(long address, int size) {
+        long page = address >>> PAGE_SHIFT;
+        byte[] data = pages.get(page);
+        if (data == null) {
+            throw new MemoryFault(address, false, size);
         }
-        hotPageNumber = pageNumber;
-        hotPage = page;
-        return page;
+        int slot = (int) page & (TLB_SIZE - 1);
+        readPageNumbers[slot] = page;
+        readPages[slot] = data;
+        return data;
+    }
+
+    @TruffleBoundary
+    private byte[] writePageSlow(long address, int size) {
+        long page = address >>> PAGE_SHIFT;
+        byte[] data = pages.get(page);
+        if (data == null) {
+            throw new MemoryFault(address, true, size);
+        }
+        int slot = (int) page & (TLB_SIZE - 1);
+        Long version = executablePageVersions.get(page);
+        if (version == null) {
+            writePageNumbers[slot] = page;
+            writePages[slot] = data;
+            return data;
+        }
+        executablePageVersions.put(page, version + 1);
+        if (cachedExecPageNumbers[slot] == page) {
+            cachedExecVersions[slot] = version + 1;
+        }
+        codeGeneration++;
+        return data;
     }
 
     public int read8(long address) {
-        byte[] p = page(address, false, 1);
+        byte[] p = readPage(address, 1);
         return p[(int) (address & PAGE_MASK)] & 0xFF;
     }
 
     public int read16(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = page(address, false, 2);
-            return Short.toUnsignedInt((short) SHORT_LE.get(p, (int) (address & PAGE_MASK)));
+            byte[] p = readPage(address, 2);
+            return Short.toUnsignedInt(LITTLE.getShort(p, (int) (address & PAGE_MASK)));
         }
+        return read16Crossing(address);
+    }
+
+    @TruffleBoundary
+    private int read16Crossing(long address) {
         return read8(address) | (read8(address + 1) << 8);
     }
 
     public long read32(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = page(address, false, 4);
-            return Integer.toUnsignedLong((int) INT_LE.get(p, (int) (address & PAGE_MASK)));
+            byte[] p = readPage(address, 4);
+            return Integer.toUnsignedLong(LITTLE.getInt(p, (int) (address & PAGE_MASK)));
         }
+        return read32Crossing(address);
+    }
+
+    @TruffleBoundary
+    private long read32Crossing(long address) {
         return (read8(address)
                 | (read8(address + 1) << 8)
                 | (read8(address + 2) << 16)
@@ -189,36 +223,48 @@ public final class Memory {
 
     public long read64(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = page(address, false, 8);
-            return (long) LONG_LE.get(p, (int) (address & PAGE_MASK));
+            byte[] p = readPage(address, 8);
+            return LITTLE.getLong(p, (int) (address & PAGE_MASK));
         }
+        return read64Crossing(address);
+    }
+
+    @TruffleBoundary
+    private long read64Crossing(long address) {
         return read32(address) | (read32(address + 4) << 32);
     }
 
     public void write8(long address, int value) {
-        byte[] p = page(address, true, 1);
+        byte[] p = writePage(address, 1);
         p[(int) (address & PAGE_MASK)] = (byte) value;
-        bumpCodeVersion(address);
     }
 
     public void write16(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = page(address, true, 2);
-            SHORT_LE.set(p, (int) (address & PAGE_MASK), (short) value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 2);
+            LITTLE.putShort(p, (int) (address & PAGE_MASK), (short) value);
             return;
         }
+        write16Crossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write16Crossing(long address, int value) {
         write8(address, value);
         write8(address + 1, value >>> 8);
     }
 
     public void write32(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = page(address, true, 4);
-            INT_LE.set(p, (int) (address & PAGE_MASK), (int) value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 4);
+            LITTLE.putInt(p, (int) (address & PAGE_MASK), (int) value);
             return;
         }
+        write32Crossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write32Crossing(long address, long value) {
         write8(address, (int) value);
         write8(address + 1, (int) (value >>> 8));
         write8(address + 2, (int) (value >>> 16));
@@ -227,28 +273,42 @@ public final class Memory {
 
     public void write64(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = page(address, true, 8);
-            LONG_LE.set(p, (int) (address & PAGE_MASK), value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 8);
+            LITTLE.putLong(p, (int) (address & PAGE_MASK), value);
             return;
         }
+        write64Crossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write64Crossing(long address, long value) {
         write32(address, value);
         write32(address + 4, value >>> 32);
     }
 
     public int read16BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = page(address, false, 2);
-            return Short.toUnsignedInt((short) SHORT_BE.get(p, (int) (address & PAGE_MASK)));
+            byte[] p = readPage(address, 2);
+            return Short.toUnsignedInt(BIG.getShort(p, (int) (address & PAGE_MASK)));
         }
+        return read16BECrossing(address);
+    }
+
+    @TruffleBoundary
+    private int read16BECrossing(long address) {
         return (read8(address) << 8) | read8(address + 1);
     }
 
     public long read32BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = page(address, false, 4);
-            return Integer.toUnsignedLong((int) INT_BE.get(p, (int) (address & PAGE_MASK)));
+            byte[] p = readPage(address, 4);
+            return Integer.toUnsignedLong(BIG.getInt(p, (int) (address & PAGE_MASK)));
         }
+        return read32BECrossing(address);
+    }
+
+    @TruffleBoundary
+    private long read32BECrossing(long address) {
         return ((long) read8(address) << 24)
                 | (read8(address + 1) << 16)
                 | (read8(address + 2) << 8)
@@ -257,30 +317,43 @@ public final class Memory {
 
     public long read64BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = page(address, false, 8);
-            return (long) LONG_BE.get(p, (int) (address & PAGE_MASK));
+            byte[] p = readPage(address, 8);
+            return BIG.getLong(p, (int) (address & PAGE_MASK));
         }
+        return read64BECrossing(address);
+    }
+
+    @TruffleBoundary
+    private long read64BECrossing(long address) {
         return (read32BE(address) << 32) | read32BE(address + 4);
     }
 
     public void write16BE(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            byte[] p = page(address, true, 2);
-            SHORT_BE.set(p, (int) (address & PAGE_MASK), (short) value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 2);
+            BIG.putShort(p, (int) (address & PAGE_MASK), (short) value);
             return;
         }
+        write16BECrossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write16BECrossing(long address, int value) {
         write8(address, value >>> 8);
         write8(address + 1, value);
     }
 
     public void write32BE(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            byte[] p = page(address, true, 4);
-            INT_BE.set(p, (int) (address & PAGE_MASK), (int) value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 4);
+            BIG.putInt(p, (int) (address & PAGE_MASK), (int) value);
             return;
         }
+        write32BECrossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write32BECrossing(long address, long value) {
         write8(address, (int) (value >>> 24));
         write8(address + 1, (int) (value >>> 16));
         write8(address + 2, (int) (value >>> 8));
@@ -289,11 +362,15 @@ public final class Memory {
 
     public void write64BE(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            byte[] p = page(address, true, 8);
-            LONG_BE.set(p, (int) (address & PAGE_MASK), value);
-            bumpCodeVersion(address);
+            byte[] p = writePage(address, 8);
+            BIG.putLong(p, (int) (address & PAGE_MASK), value);
             return;
         }
+        write64BECrossing(address, value);
+    }
+
+    @TruffleBoundary
+    private void write64BECrossing(long address, long value) {
         write32BE(address, value >>> 32);
         write32BE(address + 4, value);
     }
@@ -308,7 +385,7 @@ public final class Memory {
         int done = 0;
         while (done < length) {
             long current = address + done;
-            byte[] p = page(current, false, length);
+            byte[] p = readPage(current, length);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = Math.min(length - done, PAGE_SIZE - inPage);
             System.arraycopy(p, inPage, destination, offset + done, chunk);
@@ -320,38 +397,11 @@ public final class Memory {
         int done = 0;
         while (done < length) {
             long current = address + done;
-            byte[] p = page(current, true, length);
+            byte[] p = writePage(current, length);
             int inPage = (int) (current & PAGE_MASK);
             int chunk = Math.min(length - done, PAGE_SIZE - inPage);
             System.arraycopy(source, offset + done, p, inPage, chunk);
-            bumpCodeVersion(current);
             done += chunk;
-        }
-    }
-
-    private void bumpCodeVersion(long address) {
-        long page = address >>> PAGE_SHIFT;
-        if (page == badNonExecutableWritePage) {
-            return;
-        }
-        int execSlot = (int) page & (NON_EXEC_CACHE_SIZE - 1);
-        if (nonExecutableWritePages[execSlot] == page) {
-            badNonExecutableWritePage = page;
-            return;
-        }
-        Long version = executablePageVersions.get(page);
-        if (version != null) {
-            long next = version + 1;
-            executablePageVersions.put(page, next);
-            int slot = (int) page & (EXEC_CACHE_SIZE - 1);
-            if (cachedExecPageNumbers[slot] == page) {
-                cachedExecVersions[slot] = next;
-            }
-            codeGeneration++;
-            badNonExecutableWritePage = Long.MIN_VALUE;
-        } else {
-            nonExecutableWritePages[execSlot] = page;
-            badNonExecutableWritePage = page;
         }
     }
 

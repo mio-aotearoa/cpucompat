@@ -26,6 +26,8 @@ import com.cpucompat.elf.RawImageLoader;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
+import com.oracle.truffle.api.Truffle;
 import com.oracle.truffle.api.TruffleLanguage;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
@@ -34,12 +36,15 @@ import org.graalvm.options.OptionValues;
 
 /** One guest process: memory, initial stack, CPU and system calls. */
 public final class CpuContext {
+    private final CpuLanguage language;
     private final TruffleLanguage.Env env;
 
-    CpuContext(TruffleLanguage.Env env) {
+    CpuContext(CpuLanguage language, TruffleLanguage.Env env) {
+        this.language = language;
         this.env = env;
     }
 
+    @TruffleBoundary
     public int runProgram(byte[] image) {
         Memory memory = new Memory();
         LoadedElf elf;
@@ -108,6 +113,10 @@ public final class CpuContext {
             case FDS -> new FdsCpu(memory, syscalls);
         };
         cpu.init(elf.entry(), stackPointer);
+        if (useRegions(options.get(CpuLanguage.Regions), cpu)) {
+            cpu.setRegions(new Regions(language, cpu, memory, options.get(CpuLanguage.RegionThreshold),
+                    !canCompile()));
+        }
 
         try {
             long steps = cpu.run(maxSteps);
@@ -127,6 +136,19 @@ public final class CpuContext {
                     + " (" + elf.arch().displayName() + "): " + fault.getMessage(), fault);
         }
         return cpu.exitCode();
+    }
+
+    /** True if the Truffle runtime compiles; the fallback runtime only interprets. */
+    private static boolean canCompile() {
+        return !"Interpreted".equals(Truffle.getRuntime().getName());
+    }
+
+    private static boolean useRegions(CpuLanguage.RegionMode mode, AbstractCpu cpu) {
+        return cpu.supportsRegions() && switch (mode) {
+            case AUTO -> canCompile();
+            case TRUE -> true;
+            case FALSE -> false;
+        };
     }
 
     private long buildInitialStack(Memory memory, long stackTop, long entry, int addressBits,

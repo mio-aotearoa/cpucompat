@@ -7,6 +7,7 @@ import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -162,24 +163,41 @@ public final class PowerPc64Cpu extends AbstractCpu {
         return ctrOk && crOk;
     }
 
+    /** Mask with ones from bit mb to bit me (bit 0 is the most significant), wrapping if mb > me. */
     private static long mask64(int mb, int me) {
-        long mask = 0;
-        int i = mb;
-        while (true) {
-            mask |= 1L << (63 - i);
-            if (i == me) {
-                break;
-            }
-            i = (i + 1) & 63;
-        }
-        return mask;
+        long from = -1L >>> mb;
+        long to = -1L << (63 - me);
+        return mb <= me ? from & to : from | to;
     }
 
     @Override
-    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = littleEndian ? memory.read32(at) : memory.read32BE(at);
+        int traits = PowerPcCpu.regionTraits(insn);
+        if (traits < 0) {
+            return null;
+        }
+        return new RegionInstruction.Word(at, at + 4, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        execute(instruction.address, ((RegionInstruction.Word) instruction).word);
+    }
+
+    @Override
     public void step() {
         long at = pc;
-        long insn = littleEndian ? insnCache.fetch32(memory, at) : insnCache.fetch32BE(memory, at);
+        execute(at, littleEndian ? insnCache.fetch32(memory, at) : insnCache.fetch32BE(memory, at));
+    }
+
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    private void execute(long at, long insn) {
         pc = at + 4;
         int op = (int) (insn >>> 26);
         boolean rc = (insn & 1) != 0;

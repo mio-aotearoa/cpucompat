@@ -36,6 +36,24 @@ class TortureTest {
     @ParameterizedTest
     @MethodSource("programs")
     void matchesQemu(String name) throws IOException {
+        run(name);
+    }
+
+    /** Runs hot code as Truffle regions, which the runtime of the tests only interprets. */
+    @ParameterizedTest
+    @MethodSource("programs")
+    void regionsMatchQemu(String name) throws IOException {
+        System.setProperty("polyglot.cpucompat.Regions", "true");
+        System.setProperty("polyglot.cpucompat.RegionThreshold", "2");
+        try {
+            run(name);
+        } finally {
+            System.clearProperty("polyglot.cpucompat.Regions");
+            System.clearProperty("polyglot.cpucompat.RegionThreshold");
+        }
+    }
+
+    private static void run(String name) throws IOException {
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         ByteArrayOutputStream err = new ByteArrayOutputStream();
         int code = Main.run(new String[] {"--max-steps", "100000000",

@@ -7,9 +7,11 @@ import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.nodes.ExplodeLoop;
 
 /**
  * Big-endian 32-bit PowerPC interpreter (user mode, Linux system calls).
@@ -106,17 +108,11 @@ public final class PowerPcCpu extends AbstractCpu {
         cr = (cr & ~(0xFL << shift)) | (field << shift);
     }
 
+    /** Mask with ones from bit mb to bit me (bit 0 is the most significant), wrapping if mb > me. */
     private static long mask32(int mb, int me) {
-        long mask = 0;
-        int i = mb;
-        while (true) {
-            mask |= 1L << (31 - i);
-            if (i == me) {
-                break;
-            }
-            i = (i + 1) & 31;
-        }
-        return mask;
+        long from = MASK >>> mb;
+        long to = (MASK << (31 - me)) & MASK;
+        return mb <= me ? from & to : from | to;
     }
 
     private static long rotateLeft32(long value, int amount) {
@@ -142,10 +138,53 @@ public final class PowerPcCpu extends AbstractCpu {
     }
 
     @Override
-    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    public long pcMask() {
+        return MASK;
+    }
+
+    @Override
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    /** Traits of a PowerPC instruction, or -1 if it must be interpreted. */
+    static int regionTraits(long insn) {
+        int op = (int) (insn >>> 26);
+        int xo = (int) ((insn >>> 1) & 0x3FF);
+        return switch (op) {
+            case 16, 18 -> RegionInstruction.BRANCH;
+            case 19 -> xo == 16 || xo == 528 ? RegionInstruction.BRANCH : 0;
+            case 17 -> -1; // system calls are interpreted
+            case 36, 37, 38, 39, 44, 45, 47, 52, 53, 54, 55, 62 -> RegionInstruction.STORE;
+            // All indexed stores have bit 7 set and end in 20 to 23.
+            case 31 -> (xo & 0x80) != 0 && (xo & 0x1C) == 0x14 ? RegionInstruction.STORE : 0;
+            default -> 0;
+        };
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = memory.read32BE(at);
+        int traits = regionTraits(insn);
+        if (traits < 0) {
+            return null;
+        }
+        return new RegionInstruction.Word(at, (at + 4) & MASK, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        execute(instruction.address, ((RegionInstruction.Word) instruction).word);
+    }
+
+    @Override
     public void step() {
         long at = pc & MASK;
-        long insn = insnCache.fetch32BE(memory, at);
+        execute(at, insnCache.fetch32BE(memory, at));
+    }
+
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    private void execute(long at, long insn) {
         pc = (at + 4) & MASK;
         int op = (int) (insn >>> 26);
         boolean rc = (insn & 1) != 0;
@@ -382,20 +421,7 @@ public final class PowerPcCpu extends AbstractCpu {
                 memory.write16BE(address, (int) r[rs]);
                 if (raField != 0) r[raField] = address;
             }
-            case 46 -> { // lmw
-                int raField = (int) ((insn >>> 16) & 31);
-                long address = ra(raField) + sx(insn & 0xFFFF, 16);
-                for (int reg = (int) ((insn >>> 21) & 31); reg < 32; reg++, address += 4) {
-                    r[reg] = memory.read32BE(address & MASK);
-                }
-            }
-            case 47 -> { // stmw
-                int raField = (int) ((insn >>> 16) & 31);
-                long address = ra(raField) + sx(insn & 0xFFFF, 16);
-                for (int reg = (int) ((insn >>> 21) & 31); reg < 32; reg++, address += 4) {
-                    memory.write32BE(address & MASK, r[reg]);
-                }
-            }
+            case 46, 47 -> transferMultiple(insn, op == 46); // lmw / stmw
             case 48 -> { // lfs
                 int rt = (int) ((insn >>> 21) & 31);
                 int raField = (int) ((insn >>> 16) & 31);
@@ -422,6 +448,19 @@ public final class PowerPcCpu extends AbstractCpu {
             }
             default -> throw new CpuException(String.format(
                     "unsupported PowerPC instruction 0x%08x at 0x%x", insn & MASK, at));
+        }
+    }
+
+    @ExplodeLoop
+    private void transferMultiple(long insn, boolean load) {
+        long address = ra((int) ((insn >>> 16) & 31)) + sx(insn & 0xFFFF, 16);
+        for (int reg = (int) ((insn >>> 21) & 31); reg < 32; reg++) {
+            if (load) {
+                r[reg] = memory.read32BE(address & MASK);
+            } else {
+                memory.write32BE(address & MASK, r[reg]);
+            }
+            address += 4;
         }
     }
 

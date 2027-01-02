@@ -7,6 +7,7 @@ import com.oracle.truffle.api.HostCompilerDirectives;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
 
@@ -51,10 +52,33 @@ public final class Riscv32Cpu extends AbstractCpu {
     }
 
     @Override
-    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = memory.read32(at);
+        int traits = RiscvCpu.regionTraits(insn);
+        if (traits < 0) {
+            return null;
+        }
+        return new RegionInstruction.Word(at, (at + 4) & MASK, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        execute(instruction.address, ((RegionInstruction.Word) instruction).word);
+    }
+
+    @Override
     public void step() {
         long at = pc;
-        long insn = insnCache.fetch32(memory, at);
+        execute(at, insnCache.fetch32(memory, at));
+    }
+
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    private void execute(long at, long insn) {
         long next = (at + 4) & MASK;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;

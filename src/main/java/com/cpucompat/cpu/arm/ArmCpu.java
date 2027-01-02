@@ -6,9 +6,12 @@ package com.cpucompat.cpu.arm;
 import com.cpucompat.Arch;
 import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.InstructionCache;
+import com.cpucompat.cpu.RegionInstruction;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.sys.SyscallHandler;
+import com.oracle.truffle.api.CompilerDirectives.TruffleBoundary;
+import com.oracle.truffle.api.nodes.ExplodeLoop;
 
 /**
  * ARMv7 A32 (ARM state) integer interpreter. It covers the integer arithmetic,
@@ -79,12 +82,17 @@ public final class ArmCpu extends AbstractCpu {
         return r[reg] & MASK;
     }
 
+    @TruffleBoundary
+    private static CpuException thumbUnsupported(long target, long at) {
+        return new CpuException("Thumb state is not supported (branch to 0x"
+                + Long.toHexString(target) + " at 0x" + Long.toHexString(at) + ")");
+    }
+
     private void writeReg(int reg, long value, long at) {
         value &= MASK;
         if (reg == PC) {
             if ((value & 1) != 0) { // writes to PC interwork on ARMv7
-                throw new CpuException("Thumb state is not supported (branch to 0x"
-                        + Long.toHexString(value) + " at 0x" + Long.toHexString(at) + ")");
+                throw thumbUnsupported(value, at);
             }
             pc = value & ~3L;
         } else {
@@ -293,6 +301,56 @@ public final class ArmCpu extends AbstractCpu {
             insn = memory.read32(at);
             kind = classify(insn);
         }
+        execute(kind, at, insn);
+    }
+
+    @Override
+    public long pcMask() {
+        return MASK;
+    }
+
+    @Override
+    public boolean supportsRegions() {
+        return true;
+    }
+
+    @Override
+    public RegionInstruction decodeForRegion(long at) {
+        long insn = memory.read32(at);
+        int kind = classify(insn);
+        int high = (int) ((insn >>> 16) & 0xF);
+        int low = (int) ((insn >>> 12) & 0xF);
+        boolean load = (insn & 0x0010_0000L) != 0;
+        boolean branch;
+        boolean store = false;
+        switch (kind) {
+            case K_SVC, K_SLOW -> {
+                return null;
+            }
+            case K_BRANCH -> branch = true;
+            case K_BLOCK -> {
+                branch = (insn & 0x8000) != 0 || high == PC;
+                store = !load;
+            }
+            case K_LOADSTORE, K_LOADSTOREHALF -> {
+                boolean writeback = (insn & 0x0120_0000L) != 0x0100_0000L;
+                branch = low >= LR || (high == PC && writeback); // LDRD also loads Rt + 1
+                store = !load; // includes LDRD
+            }
+            case K_MULTIPLY, K_MISC -> branch = high == PC || low == PC;
+            default -> branch = low == PC;
+        }
+        int traits = (branch ? RegionInstruction.BRANCH : 0) | (store ? RegionInstruction.STORE : 0);
+        return new RegionInstruction.Word(at, (at + 4) & MASK, traits, insn);
+    }
+
+    @Override
+    public void executeInRegion(RegionInstruction instruction) {
+        long insn = ((RegionInstruction.Word) instruction).word;
+        execute(classify(insn), instruction.address, insn);
+    }
+
+    private void execute(int kind, long at, long insn) {
         pc = (at + 4) & MASK;
         int cond = (int) ((insn >>> 28) & 0xF);
         if (!condition(cond)) {
@@ -800,6 +858,7 @@ public final class ArmCpu extends AbstractCpu {
         return true;
     }
 
+    @ExplodeLoop
     private boolean execBlockTransfer(long insn, long at) {
         if ((insn & 0x0E00_0000L) != 0x0800_0000L) {
             return false;

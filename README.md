@@ -91,6 +91,8 @@ try (Context context = Context.newBuilder("cpucompat")
 ```
 
 Truffle language options are `cpucompat.MaxSteps` and `cpucompat.Trace`.
+`cpucompat.Regions` and `cpucompat.RegionThreshold` control the compiler, see
+[How the GraalVM part works](#how-the-graalvm-part-works).
 
 The CLI also accepts QEMU user-mode options: `-strace`, `-L PATH`, `-E VAR=VALUE`,
 `-U VAR`, `-0 ARGV0`, `-cpu MODEL`, `-singlestep`, `-one-insn-per-tb`, and
@@ -508,12 +510,29 @@ the step limit. Each CPU has its own decoder and state class; the shared pieces
 are the sparse page memory, ELF loader, system call layer, and Truffle wrapper.
 
 This build uses Truffle API `25.6.5.1`. It is a real Truffle language embeddable
-through the Polyglot API, but guest instructions are decoded in a Java loop
-rather than as individually specialized Truffle AST nodes. On a GraalVM JDK the
-host loop can run under the Graal JIT. The hot x86 and PowerPC dispatch loops use
-GraalVM `BytecodeInterpreterSwitch` host hints; x86 also uses the threaded-switch
-hint and cached decoded blocks. This repository does not generate native images
-or claim per-instruction partial evaluation.
+through the Polyglot API. Guest code starts in a Java interpreter loop. The hot
+x86 and PowerPC dispatch loops use GraalVM `BytecodeInterpreterSwitch` host hints;
+x86 also uses the threaded-switch hint and cached decoded blocks.
+
+On a GraalVM JDK, hot guest code is then compiled to machine code. This works for
+x86-64, x86-32, AArch64, ARMv7, RISC-V 64 and 32, and PowerPC 32 and 64:
+
+1. `Regions` counts backward jumps. When a target is hot, it records the
+   instructions that the interpreter executes from there, with the jumps between
+   them, as a region of at most 400 instructions.
+2. `RegionRootNode` executes a region with the same `execute` methods as the
+   interpreter. The instruction words are compilation constants, so Truffle's
+   partial evaluation unrolls the region and folds the decoding.
+3. The interpreter continues until the compiled code is ready. Code that leaves a
+   region often is added to it, and the region is compiled again.
+
+Regions are checked against the version of their code pages, so self-modifying
+code works, and the step limit stays exact. System calls always run in the
+interpreter. The option `cpucompat.Regions` is `auto` by default, which uses regions
+only if the Truffle runtime can compile. A stock OpenJDK cannot, and uses the
+interpreter loop alone. `false` turns regions off, and `true` also runs them without
+a compiler, which is slow and meant for tests. `cpucompat.RegionThreshold` is the
+number of backward jumps to an address before its code is recorded.
 
 ### Relationship to GraalVM's LLVM runtime (Sulong)
 
@@ -551,6 +570,8 @@ src/main/java/com/cpucompat/
   elf/RawImageLoader.java    x86-16, FDS and RDNA 4 raw image loader
   truffle/CpuLanguage.java  Truffle registration, options, parse, root node
   truffle/CpuContext.java   guest process startup and execution loop
+  truffle/Regions.java      finds and records hot guest code
+  truffle/RegionRootNode.java compiled form of recorded guest code
 src/test/java/...           unit tests and end-to-end Truffle tests
 src/test/resources/riscv-tests/  prebuilt official riscv-tests ELF fixtures
 examples/                   source and prebuilt ELF fixtures
@@ -585,7 +606,9 @@ The test suite checks:
 - programs in `src/test/native/` whose output must match QEMU user mode: a C
   torture program on nine targets, instruction-level tests of results and flags
   for x86, ARM, AArch64, and PowerPC, and random Xtensa programs. They are
-  prebuilt; `scripts/gen-torture-tests.sh` rebuilds them with Zig and QEMU,
+  prebuilt; `scripts/gen-torture-tests.sh` rebuilds them with Zig and QEMU. Each
+  program runs once in the interpreter and once with regions,
+- exact step limits, self-modifying code and faults inside regions,
 - direct CPU tests for multiply, shifts, stack loads/stores, branches, ALU flags,
   `push`/`pop`, 128-bit RISC-V wraparound, PowerPC 64 in both byte orders,
   pi32v2 arithmetic/stack/branches, Xtensa and x86-16 arithmetic, RDNA 4
