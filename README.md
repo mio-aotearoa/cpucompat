@@ -464,6 +464,8 @@ java -cp target/cpucompat-result/share/java/cpucompat.jar \
 `BenchmarkMain` prints a timing for every warm-up and measured execution. Each
 run resets the guest memory, CPU and system calls, and reuses the recorded and
 compiled regions, so the measured runs use the code warmed up by earlier runs.
+It disables background compilation, so a warm-up run waits for Truffle
+compilations to finish instead of timing while compiler threads still run.
 GraalWasm modules and Sulong bitcode also run in one context, so their compiled code is reused too.
 
 `scripts/benchmark-report.py` builds CoreMark, runs every ELF architecture with

@@ -83,7 +83,7 @@ public final class Main {
     static int runBenchmark(String[] args, int warmup, int runs, PrintStream out, PrintStream err) {
         Session session;
         try {
-            session = Session.open(args, out, err);
+            session = Session.open(args, out, err, true);
         } catch (ExitSignal exit) {
             return exit.code;
         } catch (IOException e) {
@@ -134,7 +134,7 @@ public final class Main {
         private final Source source;
 
         private Session(Options options, EmbeddedRunner.Kind kind, File file,
-                        PrintStream out, PrintStream err) throws IOException {
+                        PrintStream out, PrintStream err, boolean synchronousCompilation) throws IOException {
             this.kind = kind;
             this.out = out;
             this.err = err;
@@ -149,22 +149,35 @@ public final class Main {
             context = switch (kind) {
                 case WASM -> EmbeddedRunner.newWasmContext(options.guestArguments, out, err);
                 case LLVM -> EmbeddedRunner.newLlvmContext(options.guestArguments, out, err);
-                default -> Context.newBuilder(CpuLanguage.ID)
-                        .in(System.in)
-                        .out(out)
-                        .err(err)
-                        .allowAllAccess(false)
-                        .option("engine.WarnInterpreterOnly", "false")
-                        .option("cpucompat.MaxSteps", Long.toString(options.maxSteps))
-                        .option("cpucompat.Trace", Boolean.toString(options.trace))
-                        .option("cpucompat.GuestEnv", options.encodedEnv)
-                        .option("cpucompat.RootPrefix", options.rootPrefix)
-                        .arguments(CpuLanguage.ID, options.guestArguments)
-                        .build();
+                default -> {
+                    Context.Builder builder = Context.newBuilder(CpuLanguage.ID)
+                            .in(System.in)
+                            .out(out)
+                            .err(err)
+                            .allowAllAccess(false)
+                            .option("engine.WarnInterpreterOnly", "false")
+                            .option("cpucompat.MaxSteps", Long.toString(options.maxSteps))
+                            .option("cpucompat.Trace", Boolean.toString(options.trace))
+                            .option("cpucompat.GuestEnv", options.encodedEnv)
+                            .option("cpucompat.RootPrefix", options.rootPrefix)
+                            .arguments(CpuLanguage.ID, options.guestArguments);
+                    if (synchronousCompilation) {
+                        // Benchmark warm-up runs must wait for Truffle compilations to finish.
+                        builder.allowExperimentalOptions(true)
+                                .option("engine.BackgroundCompilation", "false");
+                    }
+                    yield builder.build();
+                }
             };
         }
 
         private static Session open(String[] args, PrintStream out, PrintStream err)
+                throws ExitSignal, IOException {
+            return open(args, out, err, false);
+        }
+
+        private static Session open(String[] args, PrintStream out, PrintStream err,
+                                    boolean synchronousCompilation)
                 throws ExitSignal, IOException {
             Options options = parse(args, out, err);
             File file = new File(options.path);
@@ -177,7 +190,7 @@ public final class Main {
                 err.println("cpucompat: trusted LLVM bitcode requires --allow-llvm (full host access)");
                 throw new ExitSignal(2);
             }
-            return new Session(options, kind, file, out, err);
+            return new Session(options, kind, file, out, err, synchronousCompilation);
         }
 
         private static Options parse(String[] args, PrintStream out, PrintStream err) throws ExitSignal {

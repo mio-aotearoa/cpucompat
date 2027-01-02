@@ -455,7 +455,7 @@ public final class X86Cpu extends AbstractCpu implements SyscallHandler.ThreadPo
     }
 
     private long readMemory(long address, int width) {
-        return readMemoryRaw(address + segmentBase, width);
+        return readMemoryRaw(address, width);
     }
 
     private long readMemoryRaw(long address, int width) {
@@ -469,7 +469,7 @@ public final class X86Cpu extends AbstractCpu implements SyscallHandler.ThreadPo
     }
 
     private void writeMemory(long address, int width, long value) {
-        writeMemoryRaw(address + segmentBase, width, value);
+        writeMemoryRaw(address, width, value);
     }
 
     private void writeMemoryRaw(long address, int width, long value) {
@@ -1583,14 +1583,15 @@ public final class X86Cpu extends AbstractCpu implements SyscallHandler.ThreadPo
     }
 
     private long readRM(State st, RM rm, int width, Decoder d) {
-        return rm.isReg ? readReg(st, rm.reg, width) : readMemory(resolveAddress(rm, d), width);
+        return rm.isReg ? readReg(st, rm.reg, width)
+                : readMemoryRaw(resolveAddress(rm, d) + segmentBase, width);
     }
 
     private void writeRM(State st, RM rm, int width, long value, Decoder d) {
         if (rm.isReg) {
             writeReg(st, rm.reg, width, value);
         } else {
-            writeMemory(resolveAddress(rm, d), width, value);
+            writeMemoryRaw(resolveAddress(rm, d) + segmentBase, width, value);
         }
     }
 
@@ -2618,13 +2619,13 @@ public final class X86Cpu extends AbstractCpu implements SyscallHandler.ThreadPo
             case 0xA0, 0xA1 -> { // MOV AL/rAX, moffs
                 int width = op == 0xA0 ? 1 : opsize;
                 long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
-                writeReg(st, RAX, width, readMemory(address, width));
+                writeReg(st, RAX, width, readMemoryRaw(address + segmentBase, width));
                 st.pc = d.pos;
             }
             case 0xA2, 0xA3 -> { // MOV moffs, AL/rAX
                 int width = op == 0xA2 ? 1 : opsize;
                 long address = (addr32 || mode32) ? (d.u32() & MASK32) : d.u64();
-                writeMemory(address, width, readReg(st, RAX, width));
+                writeMemoryRaw(address + segmentBase, width, readReg(st, RAX, width));
                 st.pc = d.pos;
             }
             case 0xA8 -> { // TEST AL, imm8
