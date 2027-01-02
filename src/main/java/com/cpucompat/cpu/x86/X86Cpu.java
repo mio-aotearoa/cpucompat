@@ -24,7 +24,7 @@ import java.math.BigInteger;
  * and scalar integer loads/stores. x87, SSE/AVX, atomics and string operations
  * are not implemented.
  */
-public final class X86Cpu extends AbstractCpu {
+public final class X86Cpu extends AbstractCpu implements SyscallHandler.ThreadPointer {
     /** Guest registers. Regions share the array and work on a copy of the other fields. */
     private static final class State extends CpuState {
         final long[] regs;
@@ -73,6 +73,9 @@ public final class X86Cpu extends AbstractCpu {
     private static final BigInteger TWO_64 = BigInteger.ONE.shiftLeft(64);
 
     private final boolean mode32;
+    private long fsBase;
+    private long gsBase;
+    private long segmentBase;
 
     // Per-instruction decoding state used by register helpers.
     private int rex;
@@ -248,6 +251,19 @@ public final class X86Cpu extends AbstractCpu {
         state.parityResult = 0;
         state.parityValid = true;
         state.rexPresent = false;
+        fsBase = 0;
+        gsBase = 0;
+        segmentBase = 0;
+    }
+
+    @Override
+    public void setFsBase(long base) {
+        fsBase = base;
+    }
+
+    @Override
+    public long fsBase() {
+        return fsBase;
     }
 
     @Override
@@ -439,6 +455,10 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     private long readMemory(long address, int width) {
+        return readMemoryRaw(address + segmentBase, width);
+    }
+
+    private long readMemoryRaw(long address, int width) {
         return switch (width) {
             case 1 -> memory.read8(address);
             case 2 -> memory.read16(address);
@@ -449,6 +469,10 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     private void writeMemory(long address, int width, long value) {
+        writeMemoryRaw(address + segmentBase, width, value);
+    }
+
+    private void writeMemoryRaw(long address, int width, long value) {
         switch (width) {
             case 1 -> memory.write8(address, (int) value);
             case 2 -> memory.write16(address, (int) value);
@@ -1578,13 +1602,13 @@ public final class X86Cpu extends AbstractCpu {
         int width = stackWord();
         long sp = (st.regs[RSP] - width) & (mode32 ? MASK32 : -1L);
         st.regs[RSP] = sp;
-        writeMemory(sp, width, value);
+        writeMemoryRaw(sp, width, value);
     }
 
     private long pop(State st) {
         int width = stackWord();
         long sp = st.regs[RSP];
-        long value = readMemory(sp, width);
+        long value = readMemoryRaw(sp, width);
         st.regs[RSP] = (sp + width) & (mode32 ? MASK32 : -1L);
         return value;
     }
@@ -2249,6 +2273,7 @@ public final class X86Cpu extends AbstractCpu {
                     lastBlock.recordSuccessor(at, b, generation);
                 }
             }
+            segmentBase = 0;
             Decoded[] instructions = b.instructions;
             int limit = b.count;
             if (maxSteps > 0 && steps + limit > maxSteps) {
@@ -2281,6 +2306,7 @@ public final class X86Cpu extends AbstractCpu {
     @Override
     @HostCompilerDirectives.BytecodeInterpreterSwitch
     public void step() {
+        segmentBase = 0;
         long at = mode32 ? state.pc & MASK32 : state.pc;
         long codeVersion = memory.codeVersion(at);
         if (codeVersion >= 0 && (at & Memory.PAGE_MASK) <= Memory.PAGE_SIZE - 16) {
@@ -2312,6 +2338,7 @@ public final class X86Cpu extends AbstractCpu {
     }
 
     private void stepGeneric(State st, long at) {
+        segmentBase = 0;
         addr32 = mode32;
         rex = 0;
         st.rexPresent = false;
@@ -2349,9 +2376,16 @@ public final class X86Cpu extends AbstractCpu {
                 addr32 = true;
                 rex = 0;
                 st.rexPresent = false;
-            } else if (b == 0x64 || b == 0x65) {
-                throw new CpuException(String.format(
-                        "%s FS/GS segment bases (TLS) are not supported at 0x%x", arch().displayName(), at));
+            } else if (b == 0x64) {
+                d.u8();
+                segmentBase = fsBase;
+                rex = 0;
+                st.rexPresent = false;
+            } else if (b == 0x65) {
+                d.u8();
+                segmentBase = gsBase;
+                rex = 0;
+                st.rexPresent = false;
             } else if (b == 0x2E || b == 0x36 || b == 0x3E || b == 0x26
                     || b == 0xF0 || b == 0xF2 || b == 0xF3) {
                 d.u8();
@@ -2884,6 +2918,33 @@ public final class X86Cpu extends AbstractCpu {
                 } else if (m.reg != 4) {
                     throw unsupported(0x0F00L | op2, at);
                 }
+                st.pc = d.pos;
+            }
+            case 0xB0, 0xB1 -> { // CMPXCHG r/m, r
+                int cmpWidth = op2 == 0xB0 ? 1 : width;
+                ModRM m = decodeModRM(st, d, rexBits);
+                long dest = readRM(st, m.rm, cmpWidth, d);
+                long acc = readReg(st, RAX, cmpWidth);
+                long src = readReg(st, m.reg, cmpWidth);
+                if (acc == dest) {
+                    st.zf = true;
+                    writeRM(st, m.rm, cmpWidth, src, d);
+                } else {
+                    st.zf = false;
+                    writeReg(st, RAX, cmpWidth, dest);
+                }
+                st.pc = d.pos;
+            }
+            case 0xC0, 0xC1 -> { // XADD r/m, r
+                int xaddWidth = op2 == 0xC0 ? 1 : width;
+                ModRM m = decodeModRM(st, d, rexBits);
+                long dest = readRM(st, m.rm, xaddWidth, d);
+                long src = readReg(st, m.reg, xaddWidth);
+                long sum = dest + src;
+                // flags based on sum
+                alu(st, 0, dest, src, xaddWidth); // sets flags? alu op 0 = ADD sets flags
+                writeRM(st, m.rm, xaddWidth, sum, d);
+                writeReg(st, m.reg, xaddWidth, dest);
                 st.pc = d.pos;
             }
             default -> throw unsupported(0x0F00L | op2, at);

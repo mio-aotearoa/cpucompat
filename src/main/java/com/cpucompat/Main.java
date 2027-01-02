@@ -115,6 +115,7 @@ public final class Main {
         boolean trace;
         boolean allowLlvm;
         String path;
+        String rootPrefix = "";
         String encodedEnv = "";
         String[] guestArguments;
     }
@@ -152,6 +153,7 @@ public final class Main {
                         .option("cpucompat.MaxSteps", Long.toString(options.maxSteps))
                         .option("cpucompat.Trace", Boolean.toString(options.trace))
                         .option("cpucompat.GuestEnv", options.encodedEnv)
+                        .option("cpucompat.RootPrefix", options.rootPrefix)
                         .arguments(CpuLanguage.ID, options.guestArguments)
                         .build();
             };
@@ -231,7 +233,15 @@ public final class Main {
                         guestEnvironment.remove(args[++i]);
                         continue;
                     }
-                    if (argument.equals("-L") || argument.equals("-cpu") || argument.equals("-d")
+                    if (argument.equals("-L")) {
+                        if (i + 1 >= args.length) {
+                            err.println("cpucompat: -L needs an argument");
+                            throw new ExitSignal(2);
+                        }
+                        options.rootPrefix = args[++i];
+                        continue;
+                    }
+                    if (argument.equals("-cpu") || argument.equals("-d")
                             || argument.equals("-D") || argument.equals("-B") || argument.equals("-R")
                             || argument.equals("-p") || argument.equals("-g") || argument.equals("-G")) {
                         if (i + 1 >= args.length) {

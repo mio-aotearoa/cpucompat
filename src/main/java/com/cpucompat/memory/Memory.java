@@ -57,11 +57,11 @@ public final class Memory {
         static final byte READ = 1;
         static final byte READ_WRITE = 2;
 
-        final long base;
-        final long size;
-        final byte[] data;
+        @CompilationFinal final long base;
+        @CompilationFinal final long size;
+        @CompilationFinal final byte[] data;
         /** What the fast path may do with each page; 0 if nothing. */
-        final byte[] access;
+        @CompilationFinal final byte[] access;
 
         Window(long base, long size) {
             this.base = base;
@@ -86,6 +86,15 @@ public final class Memory {
 
         boolean canWrite(long address) {
             return accessTo(address) == READ_WRITE;
+        }
+
+        /** True when the whole access lies in this window and its page is mapped. */
+        boolean canReadAll(long address) {
+            return Long.compareUnsigned(address - base, size) < 0 && accessTo(address) != 0;
+        }
+
+        boolean canWriteAll(long address) {
+            return Long.compareUnsigned(address - base, size) < 0 && accessTo(address) == READ_WRITE;
         }
 
         int index(long address) {
@@ -324,11 +333,11 @@ public final class Memory {
     }
 
     public int read8(long address) {
+        if (stackWindow.canReadAll(address)) {
+            return stackWindow.data[stackWindow.index(address)] & 0xFF;
+        }
         if (imageWindow.canRead(address)) {
             return imageWindow.data[imageWindow.index(address)] & 0xFF;
-        }
-        if (stackWindow.canRead(address)) {
-            return stackWindow.data[stackWindow.index(address)] & 0xFF;
         }
         if (mmapWindow.canRead(address)) {
             return mmapWindow.data[mmapWindow.index(address)] & 0xFF;
@@ -343,10 +352,10 @@ public final class Memory {
     }
 
     public void write8(long address, int value) {
-        if (imageWindow.canWrite(address)) {
-            imageWindow.data[imageWindow.index(address)] = (byte) value;
-        } else if (stackWindow.canWrite(address)) {
+        if (stackWindow.canWriteAll(address)) {
             stackWindow.data[stackWindow.index(address)] = (byte) value;
+        } else if (imageWindow.canWrite(address)) {
+            imageWindow.data[imageWindow.index(address)] = (byte) value;
         } else if (mmapWindow.canWrite(address)) {
             mmapWindow.data[mmapWindow.index(address)] = (byte) value;
         } else {
@@ -362,11 +371,11 @@ public final class Memory {
 
     public int read16(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            if (stackWindow.canReadAll(address)) {
+                return Short.toUnsignedInt(LITTLE.getShort(stackWindow.data, stackWindow.index(address)));
+            }
             if (imageWindow.canRead(address)) {
                 return Short.toUnsignedInt(LITTLE.getShort(imageWindow.data, imageWindow.index(address)));
-            }
-            if (stackWindow.canRead(address)) {
-                return Short.toUnsignedInt(LITTLE.getShort(stackWindow.data, stackWindow.index(address)));
             }
             if (mmapWindow.canRead(address)) {
                 return Short.toUnsignedInt(LITTLE.getShort(mmapWindow.data, mmapWindow.index(address)));
@@ -386,12 +395,12 @@ public final class Memory {
 
     public void write16(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            if (imageWindow.canWrite(address)) {
-                LITTLE.putShort(imageWindow.data, imageWindow.index(address), (short) value);
+            if (stackWindow.canWriteAll(address)) {
+                LITTLE.putShort(stackWindow.data, stackWindow.index(address), (short) value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                LITTLE.putShort(stackWindow.data, stackWindow.index(address), (short) value);
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putShort(imageWindow.data, imageWindow.index(address), (short) value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {
@@ -415,11 +424,11 @@ public final class Memory {
 
     public long read32(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            if (stackWindow.canReadAll(address)) {
+                return Integer.toUnsignedLong(LITTLE.getInt(stackWindow.data, stackWindow.index(address)));
+            }
             if (imageWindow.canRead(address)) {
                 return Integer.toUnsignedLong(LITTLE.getInt(imageWindow.data, imageWindow.index(address)));
-            }
-            if (stackWindow.canRead(address)) {
-                return Integer.toUnsignedLong(LITTLE.getInt(stackWindow.data, stackWindow.index(address)));
             }
             if (mmapWindow.canRead(address)) {
                 return Integer.toUnsignedLong(LITTLE.getInt(mmapWindow.data, mmapWindow.index(address)));
@@ -439,12 +448,12 @@ public final class Memory {
 
     public void write32(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            if (imageWindow.canWrite(address)) {
-                LITTLE.putInt(imageWindow.data, imageWindow.index(address), (int) value);
+            if (stackWindow.canWriteAll(address)) {
+                LITTLE.putInt(stackWindow.data, stackWindow.index(address), (int) value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                LITTLE.putInt(stackWindow.data, stackWindow.index(address), (int) value);
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putInt(imageWindow.data, imageWindow.index(address), (int) value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {
@@ -468,11 +477,11 @@ public final class Memory {
 
     public long read64(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            if (stackWindow.canReadAll(address)) {
+                return LITTLE.getLong(stackWindow.data, stackWindow.index(address));
+            }
             if (imageWindow.canRead(address)) {
                 return LITTLE.getLong(imageWindow.data, imageWindow.index(address));
-            }
-            if (stackWindow.canRead(address)) {
-                return LITTLE.getLong(stackWindow.data, stackWindow.index(address));
             }
             if (mmapWindow.canRead(address)) {
                 return LITTLE.getLong(mmapWindow.data, mmapWindow.index(address));
@@ -492,12 +501,12 @@ public final class Memory {
 
     public void write64(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            if (imageWindow.canWrite(address)) {
-                LITTLE.putLong(imageWindow.data, imageWindow.index(address), value);
+            if (stackWindow.canWriteAll(address)) {
+                LITTLE.putLong(stackWindow.data, stackWindow.index(address), value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                LITTLE.putLong(stackWindow.data, stackWindow.index(address), value);
+            if (imageWindow.canWrite(address)) {
+                LITTLE.putLong(imageWindow.data, imageWindow.index(address), value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {
@@ -521,11 +530,11 @@ public final class Memory {
 
     public int read16BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
+            if (stackWindow.canReadAll(address)) {
+                return Short.toUnsignedInt(BIG.getShort(stackWindow.data, stackWindow.index(address)));
+            }
             if (imageWindow.canRead(address)) {
                 return Short.toUnsignedInt(BIG.getShort(imageWindow.data, imageWindow.index(address)));
-            }
-            if (stackWindow.canRead(address)) {
-                return Short.toUnsignedInt(BIG.getShort(stackWindow.data, stackWindow.index(address)));
             }
             if (mmapWindow.canRead(address)) {
                 return Short.toUnsignedInt(BIG.getShort(mmapWindow.data, mmapWindow.index(address)));
@@ -545,12 +554,12 @@ public final class Memory {
 
     public void write16BE(long address, int value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 2) {
-            if (imageWindow.canWrite(address)) {
-                BIG.putShort(imageWindow.data, imageWindow.index(address), (short) value);
+            if (stackWindow.canWriteAll(address)) {
+                BIG.putShort(stackWindow.data, stackWindow.index(address), (short) value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                BIG.putShort(stackWindow.data, stackWindow.index(address), (short) value);
+            if (imageWindow.canWrite(address)) {
+                BIG.putShort(imageWindow.data, imageWindow.index(address), (short) value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {
@@ -574,11 +583,11 @@ public final class Memory {
 
     public long read32BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
+            if (stackWindow.canReadAll(address)) {
+                return Integer.toUnsignedLong(BIG.getInt(stackWindow.data, stackWindow.index(address)));
+            }
             if (imageWindow.canRead(address)) {
                 return Integer.toUnsignedLong(BIG.getInt(imageWindow.data, imageWindow.index(address)));
-            }
-            if (stackWindow.canRead(address)) {
-                return Integer.toUnsignedLong(BIG.getInt(stackWindow.data, stackWindow.index(address)));
             }
             if (mmapWindow.canRead(address)) {
                 return Integer.toUnsignedLong(BIG.getInt(mmapWindow.data, mmapWindow.index(address)));
@@ -598,12 +607,12 @@ public final class Memory {
 
     public void write32BE(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 4) {
-            if (imageWindow.canWrite(address)) {
-                BIG.putInt(imageWindow.data, imageWindow.index(address), (int) value);
+            if (stackWindow.canWriteAll(address)) {
+                BIG.putInt(stackWindow.data, stackWindow.index(address), (int) value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                BIG.putInt(stackWindow.data, stackWindow.index(address), (int) value);
+            if (imageWindow.canWrite(address)) {
+                BIG.putInt(imageWindow.data, imageWindow.index(address), (int) value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {
@@ -627,11 +636,11 @@ public final class Memory {
 
     public long read64BE(long address) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
+            if (stackWindow.canReadAll(address)) {
+                return BIG.getLong(stackWindow.data, stackWindow.index(address));
+            }
             if (imageWindow.canRead(address)) {
                 return BIG.getLong(imageWindow.data, imageWindow.index(address));
-            }
-            if (stackWindow.canRead(address)) {
-                return BIG.getLong(stackWindow.data, stackWindow.index(address));
             }
             if (mmapWindow.canRead(address)) {
                 return BIG.getLong(mmapWindow.data, mmapWindow.index(address));
@@ -651,12 +660,12 @@ public final class Memory {
 
     public void write64BE(long address, long value) {
         if ((address & PAGE_MASK) <= PAGE_SIZE - 8) {
-            if (imageWindow.canWrite(address)) {
-                BIG.putLong(imageWindow.data, imageWindow.index(address), value);
+            if (stackWindow.canWriteAll(address)) {
+                BIG.putLong(stackWindow.data, stackWindow.index(address), value);
                 return;
             }
-            if (stackWindow.canWrite(address)) {
-                BIG.putLong(stackWindow.data, stackWindow.index(address), value);
+            if (imageWindow.canWrite(address)) {
+                BIG.putLong(imageWindow.data, imageWindow.index(address), value);
                 return;
             }
             if (mmapWindow.canWrite(address)) {

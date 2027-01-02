@@ -6,13 +6,19 @@ package com.cpucompat.elf;
 import com.cpucompat.Arch;
 import java.util.List;
 
-/** Result of loading a static ELF64 executable into guest memory. */
+/** Result of loading an ELF executable or shared object into guest memory. */
 public record LoadedElf(Arch arch, long entry, long loadBias, long imageStart, long imageEnd,
-                        List<Segment> segments, boolean darwin) {
+                        List<Segment> segments, boolean darwin, String interp, long phdr,
+                        int phentsize, int phnum) {
 
     public LoadedElf(Arch arch, long entry, long loadBias, long imageStart, long imageEnd,
                      List<Segment> segments) {
-        this(arch, entry, loadBias, imageStart, imageEnd, segments, false);
+        this(arch, entry, loadBias, imageStart, imageEnd, segments, false, null, 0, 0, 0);
+    }
+
+    public LoadedElf(Arch arch, long entry, long loadBias, long imageStart, long imageEnd,
+                     List<Segment> segments, boolean darwin) {
+        this(arch, entry, loadBias, imageStart, imageEnd, segments, darwin, null, 0, 0, 0);
     }
 
     public record Segment(long address, long memorySize, long fileSize, int flags, boolean load) {

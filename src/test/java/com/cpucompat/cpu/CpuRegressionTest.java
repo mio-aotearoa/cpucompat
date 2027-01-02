@@ -17,6 +17,7 @@ import com.cpucompat.cpu.x86.X86Cpu;
 import com.cpucompat.cpu.x86.X86_16Cpu;
 import com.cpucompat.memory.GuestMemoryLimitException;
 import com.cpucompat.memory.Memory;
+import com.cpucompat.memory.MemoryFault;
 import com.cpucompat.sys.SyscallHandler;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
@@ -80,7 +81,7 @@ class CpuRegressionTest {
 
     @Test
     void segmentPrefixesAreNotIgnored() { // mov rax, fs:[0x28]
-        assertThrows(CpuException.class, () -> run(X86Cpu::new, "64488b042528000000", 1));
+        assertThrows(MemoryFault.class, () -> run(X86Cpu::new, "64488b042528000000", 1));
     }
 
     @Test

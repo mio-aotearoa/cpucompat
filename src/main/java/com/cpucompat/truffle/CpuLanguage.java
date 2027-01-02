@@ -53,6 +53,12 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
             stability = OptionStability.STABLE)
     public static final OptionKey<String> GuestEnv = new OptionKey<>("");
 
+    @Option(name = "RootPrefix",
+            help = "Root directory for dynamic loader files (internal).",
+            category = OptionCategory.INTERNAL,
+            stability = OptionStability.STABLE)
+    public static final OptionKey<String> RootPrefix = new OptionKey<>("");
+
     /** Values of the option {@code cpucompat.Regions}. */
     public enum RegionMode {
         AUTO, TRUE, FALSE;

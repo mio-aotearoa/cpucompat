@@ -8,6 +8,10 @@ import com.cpucompat.memory.GuestMemoryLimitException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.HashMap;
+import java.util.Map;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
@@ -21,6 +25,8 @@ public final class SyscallHandler {
     public static final long ENOSYS = 38;
     public static final long EINVAL = 22;
     public static final long EBADF = 9;
+    public static final long ENOENT = 2;
+    public static final long ENOTDIR = 20;
     public static final long EIO = 5;
     public static final long EFAULT = 14;
     public static final long ENOMEM = 12;
@@ -54,6 +60,12 @@ public final class SyscallHandler {
     private final boolean darwin;
     private boolean halted;
     private int exitCode;
+    private String rootPrefix = "";
+    private ThreadPointer threadPointer;
+    private final Map<Integer, FileHandle> files = new HashMap<>();
+    private int nextFd = 3;
+    private final long pid = 1234;
+    private final long tid = 1234;
 
     public SyscallHandler(Memory memory, long initialBrk, InputStream in, OutputStream out,
                           OutputStream err, boolean trace) {
@@ -81,12 +93,39 @@ public final class SyscallHandler {
         this.mmapNext = mmapStart;
     }
 
+    /** Handle to a regular file opened by the guest. */
+    private static final class FileHandle {
+        final byte[] data;
+        long offset;
+
+        FileHandle(byte[] data) {
+            this.data = data;
+        }
+    }
+
+    /** CPU state that can receive the guest thread pointer (TLS base). */
+    public interface ThreadPointer {
+        void setFsBase(long base);
+
+        long fsBase();
+    }
+
+    public void setRootPrefix(String rootPrefix) {
+        this.rootPrefix = rootPrefix == null ? "" : rootPrefix;
+    }
+
+    public void setThreadPointer(ThreadPointer threadPointer) {
+        this.threadPointer = threadPointer;
+    }
+
     /** Restores the initial process state so that the same handler can run again. */
     public void reset() {
         brkCurrent = brkStart;
         mmapNext = mmapStart;
         halted = false;
         exitCode = 0;
+        files.clear();
+        nextFd = 3;
     }
 
     public static long stackTop() {
@@ -141,6 +180,19 @@ public final class SyscallHandler {
                         arg(args, 4), arg(args, 5));
                 case OP_MUNMAP -> 0;
                 case OP_BRK -> brk(arg(args, 0));
+                case OP_OPEN -> open(arg(args, 0), arg(args, 1), arg(args, 2));
+                case OP_OPENAT -> openat(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3));
+                case OP_FSTAT -> fstat(arg(args, 0), arg(args, 1));
+                case OP_LSEEK -> lseek(arg(args, 0), arg(args, 1), arg(args, 2));
+                case OP_MPROTECT -> mprotect(arg(args, 0), arg(args, 1), arg(args, 2));
+                case OP_ARCH_PRCTL -> archPrctl(arg(args, 0), arg(args, 1));
+                case OP_SET_TID_ADDRESS -> setTidAddress(arg(args, 0));
+                case OP_GETRANDOM -> getRandom(arg(args, 0), arg(args, 1), arg(args, 2));
+                case OP_UNAME -> uname(arg(args, 0));
+                case OP_RSEQ -> -ENOSYS;
+                case OP_SET_ROBUST_LIST -> 0;
+                case OP_GETPID -> pid;
+                case OP_GETTID -> tid;
                 case OP_EXIT, OP_EXIT_GROUP -> {
                     exitCode = (int) (arg(args, 0) & 0xFF);
                     halted = true;
@@ -168,6 +220,19 @@ public final class SyscallHandler {
     private static final int OP_BRK = 6;
     private static final int OP_EXIT = 7;
     private static final int OP_EXIT_GROUP = 8;
+    private static final int OP_OPEN = 9;
+    private static final int OP_OPENAT = 10;
+    private static final int OP_FSTAT = 11;
+    private static final int OP_LSEEK = 12;
+    private static final int OP_MPROTECT = 13;
+    private static final int OP_ARCH_PRCTL = 14;
+    private static final int OP_SET_TID_ADDRESS = 15;
+    private static final int OP_GETRANDOM = 16;
+    private static final int OP_UNAME = 17;
+    private static final int OP_RSEQ = 18;
+    private static final int OP_SET_ROBUST_LIST = 19;
+    private static final int OP_GETPID = 20;
+    private static final int OP_GETTID = 21;
 
     private int operation(Arch arch, long number) {
         // Darwin's x86-64 ABI prefixes syscall numbers with 0x2000000.
@@ -191,12 +256,25 @@ public final class SyscallHandler {
             return switch ((int) number) {
                 case 0 -> OP_READ;
                 case 1 -> OP_WRITE;
+                case 2 -> OP_OPEN;
                 case 3 -> OP_CLOSE;
+                case 5 -> OP_FSTAT;
+                case 8 -> OP_LSEEK;
                 case 9 -> OP_MMAP;
+                case 10 -> OP_MPROTECT;
                 case 11 -> OP_MUNMAP;
                 case 12 -> OP_BRK;
+                case 39 -> OP_GETPID;
                 case 60 -> OP_EXIT;
+                case 63 -> OP_UNAME;
+                case 158 -> OP_ARCH_PRCTL;
+                case 186 -> OP_GETTID;
+                case 218 -> OP_SET_TID_ADDRESS;
                 case 231 -> OP_EXIT_GROUP;
+                case 257 -> OP_OPENAT;
+                case 273 -> OP_SET_ROBUST_LIST;
+                case 318 -> OP_GETRANDOM;
+                case 334 -> OP_RSEQ;
                 default -> OP_UNKNOWN;
             };
         }
@@ -205,11 +283,22 @@ public final class SyscallHandler {
                 case 1 -> OP_EXIT;
                 case 3 -> OP_READ;
                 case 4 -> OP_WRITE;
+                case 5 -> OP_OPEN;
                 case 6 -> OP_CLOSE;
+                case 19 -> OP_LSEEK;
+                case 20 -> OP_GETPID;
                 case 45 -> OP_BRK;
                 case 91 -> OP_MUNMAP;
+                case 108 -> OP_FSTAT;
+                case 122 -> OP_UNAME;
+                case 125 -> OP_MPROTECT;
                 case 192 -> OP_MMAP;
+                case 224 -> OP_GETTID;
                 case 252 -> OP_EXIT_GROUP;
+                case 258 -> OP_SET_TID_ADDRESS;
+                case 311 -> OP_SET_ROBUST_LIST;
+                case 355 -> OP_GETRANDOM;
+                case 386 -> OP_RSEQ;
                 default -> OP_UNKNOWN;
             };
         }
@@ -242,20 +331,56 @@ public final class SyscallHandler {
         }
         // AArch64, RISC-V, Xtensa, FDS and RDNA 4 share the Linux asm-generic numbering.
         return switch ((int) number) {
+            case 56 -> OP_OPENAT;
             case 57 -> OP_CLOSE;
+            case 62 -> OP_LSEEK;
             case 63 -> OP_READ;
             case 64 -> OP_WRITE;
+            case 79 -> OP_FSTAT; // newfstatat
+            case 80 -> OP_FSTAT;
             case 93 -> OP_EXIT;
             case 94 -> OP_EXIT_GROUP;
+            case 96 -> OP_SET_TID_ADDRESS;
+            case 99 -> OP_SET_ROBUST_LIST;
+            case 160 -> OP_UNAME;
+            case 172 -> OP_GETPID;
+            case 178 -> OP_GETTID;
             case 214 -> OP_BRK;
             case 215 -> OP_MUNMAP;
             case 222 -> OP_MMAP;
+            case 226 -> OP_MPROTECT;
+            case 278 -> OP_GETRANDOM;
+            case 293 -> OP_RSEQ;
             default -> OP_UNKNOWN;
         };
     }
 
     private long read(long fd, long buffer, long count) {
-        if (fd != 0) {
+        if (fd == 0) {
+            if (count < 0) {
+                return -EINVAL;
+            }
+            if (count == 0) {
+                return 0;
+            }
+            int wanted = (int) Math.min(count, 1 << 20);
+            byte[] data = new byte[wanted];
+            try {
+                int n = in.read(data, 0, wanted);
+                if (n <= 0) {
+                    return 0;
+                }
+                memory.writeBytes(buffer, data, 0, n);
+                return n;
+            } catch (IOException e) {
+                return -EIO;
+            }
+        }
+        if (fd < 3) {
+            return -EBADF;
+        }
+        FileHandle handle = files.get((int) fd);
+        if (handle == null) {
             return -EBADF;
         }
         if (count < 0) {
@@ -264,18 +389,14 @@ public final class SyscallHandler {
         if (count == 0) {
             return 0;
         }
-        int wanted = (int) Math.min(count, 1 << 20);
-        byte[] data = new byte[wanted];
-        try {
-            int n = in.read(data, 0, wanted);
-            if (n <= 0) {
-                return 0;
-            }
-            memory.writeBytes(buffer, data, 0, n);
-            return n;
-        } catch (IOException e) {
-            return -EIO;
+        long remaining = handle.data.length - handle.offset;
+        if (remaining <= 0) {
+            return 0;
         }
+        int wanted = (int) Math.min(count, Math.min(remaining, 1 << 20));
+        memory.writeBytes(buffer, handle.data, (int) handle.offset, wanted);
+        handle.offset += wanted;
+        return wanted;
     }
 
     private long write(long fd, long buffer, long count) {
@@ -309,7 +430,16 @@ public final class SyscallHandler {
     }
 
     private long close(long fd) {
-        return fd >= 0 && fd <= 2 ? 0 : -EBADF;
+        if (fd >= 0 && fd <= 2) {
+            return 0;
+        }
+        if (fd < 3) {
+            return -EBADF;
+        }
+        if (files.remove((int) fd) == null) {
+            return -EBADF;
+        }
+        return 0;
     }
 
     private long mmap(long addr, long length, long prot, long flags, long fd, long offset) {
@@ -384,4 +514,208 @@ public final class SyscallHandler {
         brkCurrent = addr;
         return brkCurrent;
     }
+
+    private Path resolvePath(String path) {
+        if (path == null || path.isEmpty()) {
+            return null;
+        }
+        if (path.startsWith("/")) {
+            if (!rootPrefix.isEmpty()) {
+                Path candidate = Path.of(rootPrefix, path.substring(1));
+                if (Files.isRegularFile(candidate)) {
+                    return candidate;
+                }
+            }
+            Path direct = Path.of(path);
+            if (Files.isRegularFile(direct)) {
+                return direct;
+            }
+            return Path.of(rootPrefix.isEmpty() ? path : rootPrefix + path);
+        }
+        return Path.of(path);
+    }
+
+    private long open(long pathAddress, long flags, long mode) {
+        String path = readPath(pathAddress);
+        if (path == null) {
+            return -EFAULT;
+        }
+        Path resolved = resolvePath(path);
+        if (resolved == null || !Files.isRegularFile(resolved)) {
+            return -ENOENT;
+        }
+        try {
+            byte[] data = Files.readAllBytes(resolved);
+            int fd = nextFd++;
+            files.put(fd, new FileHandle(data));
+            return fd;
+        } catch (IOException e) {
+            return -EIO;
+        }
+    }
+
+    private long openat(long dirfd, long pathAddress, long flags, long mode) {
+        // Only AT_FDCWD is supported; relative descriptors are not.
+        if (dirfd != -100L) {
+            return -ENOSYS;
+        }
+        return open(pathAddress, flags, mode);
+    }
+
+    private String readPath(long address) {
+        if (address == 0) {
+            return null;
+        }
+        try {
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < 4096; i++) {
+                byte b = (byte) memory.read8(address + i);
+                if (b == 0) {
+                    return sb.toString();
+                }
+                sb.append((char) (b & 0xFF));
+            }
+            return null;
+        } catch (MemoryFault fault) {
+            return null;
+        }
+    }
+
+    private long fstat(long fd, long address) {
+        long size = 0;
+        if (fd >= 3) {
+            FileHandle handle = files.get((int) fd);
+            if (handle == null) {
+                return -EBADF;
+            }
+            size = handle.data.length;
+        } else if (fd < 0 || fd > 2) {
+            return -EBADF;
+        }
+        try {
+            // struct stat: st_size at offset 48 (x86-64). Zero the rest.
+            for (int i = 0; i < 144; i++) {
+                memory.write8(address + i, 0);
+            }
+            // st_mode: regular file
+            memory.write32(address + 24, 0x81A4);
+            memory.write64(address + 48, size);
+            return 0;
+        } catch (MemoryFault fault) {
+            return -EFAULT;
+        }
+    }
+
+    private long lseek(long fd, long offset, long whence) {
+        if (fd < 3) {
+            return -EBADF; // not supported on std streams
+        }
+        FileHandle handle = files.get((int) fd);
+        if (handle == null) {
+            return -EBADF;
+        }
+        long base = 0;
+        if (whence == 1) {
+            base = handle.offset;
+        } else if (whence == 2) {
+            base = handle.data.length;
+        } else if (whence != 0) {
+            return -EINVAL;
+        }
+        long next = base + offset;
+        if (next < 0 || next > handle.data.length) {
+            return -EINVAL;
+        }
+        handle.offset = next;
+        return next;
+    }
+
+    private long mprotect(long addr, long length, long prot) {
+        if (length <= 0) {
+            return -EINVAL;
+        }
+        if ((prot & 4) != 0) {
+            try {
+                memory.markExecutable(addr, length);
+            } catch (RuntimeException ignored) {
+                // Best effort.
+            }
+        }
+        return 0;
+    }
+
+    private long archPrctl(long code, long addr) {
+        if (threadPointer == null) {
+            return -ENOSYS;
+        }
+        if (code == 0x1002L) { // ARCH_SET_FS
+            threadPointer.setFsBase(addr);
+            return 0;
+        }
+        if (code == 0x1003L) { // ARCH_GET_FS
+            try {
+                memory.write64(addr, threadPointer.fsBase());
+            } catch (MemoryFault fault) {
+                return -EFAULT;
+            }
+            return 0;
+        }
+        if (code == 0x1001L) { // ARCH_SET_GS
+            return 0;
+        }
+        if (code == 0x1004L) { // ARCH_GET_GS
+            try {
+                memory.write64(addr, 0);
+            } catch (MemoryFault fault) {
+                return -EFAULT;
+            }
+            return 0;
+        }
+        return -EINVAL;
+    }
+
+    private long setTidAddress(long addr) {
+        if (addr != 0) {
+            try {
+                memory.write32(addr, (int) tid);
+            } catch (MemoryFault fault) {
+                return -EFAULT;
+            }
+        }
+        return tid;
+    }
+
+    private long getRandom(long buf, long len, long flags) {
+        if (len < 0) {
+            return -EINVAL;
+        }
+        int wanted = (int) Math.min(len, 1 << 20);
+        byte[] data = new byte[wanted];
+        java.util.concurrent.ThreadLocalRandom.current().nextBytes(data);
+        try {
+            memory.writeBytes(buf, data, 0, wanted);
+        } catch (MemoryFault fault) {
+            return -EFAULT;
+        }
+        return wanted;
+    }
+
+    private long uname(long buf) {
+        // struct utsname, each field 65 bytes.
+        String[] fields = {"Linux", "localhost", "6.1.0", "#1", "x86_64", "(none)"};
+        try {
+            long p = buf;
+            for (String field : fields) {
+                byte[] bytes = field.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                for (int i = 0; i < 65; i++) {
+                    memory.write8(p + i, i < bytes.length ? bytes[i] : 0);
+                }
+                p += 65;
+            }
+        } catch (MemoryFault fault) {
+            return -EFAULT;
+        }
+        return 0;
+    }
 }
+
