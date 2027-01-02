@@ -3,7 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.truffle;
 
-import com.cpucompat.cpu.Cpu;
+import com.cpucompat.cpu.AbstractCpu;
 import com.cpucompat.cpu.CpuException;
 import com.cpucompat.cpu.aarch64.AArch64Cpu;
 import com.cpucompat.cpu.fds.FdsCpu;
@@ -34,8 +34,6 @@ import org.graalvm.options.OptionValues;
 
 /** One guest process: memory, initial stack, CPU and system calls. */
 public final class CpuContext {
-    private static final long STACK_SIZE = 8L * 1024 * 1024;
-
     private final TruffleLanguage.Env env;
 
     CpuContext(TruffleLanguage.Env env) {
@@ -75,7 +73,7 @@ public final class CpuContext {
         int addressBits = elf.arch().addressBits();
         long stackTop = SyscallHandler.stackTop(addressBits);
         if (elf.arch() != Arch.X86_16 && elf.arch() != Arch.FDS) {
-            memory.mapRegion(stackTop - STACK_SIZE, STACK_SIZE);
+            memory.mapRegion(stackTop - SyscallHandler.STACK_SIZE, SyscallHandler.STACK_SIZE);
         }
         String encodedEnv = options.get(CpuLanguage.GuestEnv);
         String[] environment = encodedEnv == null || encodedEnv.isEmpty()
@@ -84,9 +82,15 @@ public final class CpuContext {
         long stackPointer = elf.arch() == Arch.FDS ? 0 : buildInitialStack(memory, stackTop, elf.entry(), addressBits,
                 elf.arch().littleEndian(), environment);
 
+        // RDNA 4 system call registers hold 32 bits; FDS has a fixed 16-bit memory map.
+        int syscallBits = switch (elf.arch()) {
+            case RDNA4 -> 32;
+            case FDS -> 16;
+            default -> addressBits;
+        };
         SyscallHandler syscalls = new SyscallHandler(memory, elf.imageEnd(), env.in(), env.out(),
-                env.err(), trace, addressBits, elf.darwin());
-        Cpu cpu = switch (elf.arch()) {
+                env.err(), trace, syscallBits, elf.darwin());
+        AbstractCpu cpu = switch (elf.arch()) {
             case X86_64 -> new X86Cpu(memory, syscalls, false);
             case X86_32 -> new X86Cpu(memory, syscalls, true);
             case AARCH64 -> new AArch64Cpu(memory, syscalls);
@@ -106,7 +110,7 @@ public final class CpuContext {
         cpu.init(elf.entry(), stackPointer);
 
         try {
-            long steps = ((com.cpucompat.cpu.AbstractCpu) cpu).run(maxSteps);
+            long steps = cpu.run(maxSteps);
             if (steps < 0) {
                 String message = "cpucompat: instruction limit reached (" + maxSteps
                         + ") at pc 0x" + Long.toHexString(cpu.pc()) + "\n";

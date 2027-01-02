@@ -65,7 +65,7 @@ public final class MachOLoader {
             }
             int command = buf.getInt(cursor);
             int size = buf.getInt(cursor + 4);
-            if (size < 8 || cursor + size > image.length) {
+            if (size < 8 || size > image.length - cursor) {
                 throw new ElfException("invalid Mach-O load command size");
             }
             if (command == LC_SEGMENT_64) {
@@ -93,8 +93,8 @@ public final class MachOLoader {
             } else if (command == LC_UNIXTHREAD) {
                 if (size >= 152 && arch == Arch.X86_64) {
                     threadEntry = buf.getLong(cursor + 144);
-                } else if (size >= 272 && arch == Arch.AARCH64) {
-                    threadEntry = buf.getLong(cursor + 264);
+                } else if (size >= 280 && arch == Arch.AARCH64) {
+                    threadEntry = buf.getLong(cursor + 272); // after x0-x28, fp, lr and sp
                 }
             } else if (command == LC_LOAD_DYLIB || command == LC_LOAD_WEAK_DYLIB
                     || command == LC_REEXPORT_DYLIB || command == LC_LOAD_DYLINKER) {
@@ -121,7 +121,7 @@ public final class MachOLoader {
                 entry = segment.vmAddress + entryOffset - segment.fileOffset;
             }
             loaded.add(new LoadedElf.Segment(segment.vmAddress, segment.vmSize, segment.fileSize,
-                    segment.protections, true));
+                    elfFlags(segment.protections), true));
             imageStart = Math.min(imageStart, segment.vmAddress);
             imageEnd = Math.max(imageEnd, segment.vmAddress + segment.vmSize);
         }
@@ -132,6 +132,11 @@ public final class MachOLoader {
             throw new ElfException("Mach-O entry point is not in a loadable segment");
         }
         return new LoadedElf(arch, entry, 0, imageStart, Memory.alignUp(imageEnd), List.copyOf(loaded), true);
+    }
+
+    /** Converts VM_PROT_READ/WRITE/EXECUTE (1/2/4) to PF_R/PF_W/PF_X (4/2/1). */
+    private static int elfFlags(int protections) {
+        return ((protections & 1) << 2) | (protections & 2) | ((protections >>> 2) & 1);
     }
 
     private record Segment(long vmAddress, long vmSize, long fileOffset, long fileSize, int protections) {

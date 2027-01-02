@@ -3,6 +3,10 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 package com.cpucompat.truffle;
 
+import com.cpucompat.cpu.CpuException;
+import com.cpucompat.elf.ElfException;
+import com.cpucompat.memory.GuestMemoryLimitException;
+import com.cpucompat.memory.MemoryFault;
 import com.oracle.truffle.api.CallTarget;
 import com.oracle.truffle.api.Option;
 import com.oracle.truffle.api.TruffleLanguage;
@@ -82,7 +86,15 @@ public final class CpuLanguage extends TruffleLanguage<CpuContext> {
 
         @Override
         public Object execute(VirtualFrame frame) {
-            return CpuLanguage.currentContext(this).runProgram(image);
+            return run(CpuLanguage.currentContext(this));
+        }
+
+        private int run(CpuContext context) {
+            try {
+                return context.runProgram(image);
+            } catch (CpuException | ElfException | MemoryFault | GuestMemoryLimitException e) {
+                throw new GuestException(e, this);
+            }
         }
 
         @Override

@@ -4,6 +4,7 @@
 package com.cpucompat.sys;
 
 import com.cpucompat.Arch;
+import com.cpucompat.memory.GuestMemoryLimitException;
 import com.cpucompat.memory.Memory;
 import com.cpucompat.memory.MemoryFault;
 import java.io.IOException;
@@ -30,6 +31,12 @@ public final class SyscallHandler {
     private static final long MMAP_BASE_32 = 0x4000_0000L;
     private static final long MAP_FIXED = 0x10;
     private static final long MAP_ANONYMOUS = 0x20;
+    private static final long MAP_ANONYMOUS_DARWIN = 0x1000;
+    private static final long PROT_EXEC = 4;
+    private static final int MAX_ERRNO = 4095;
+
+    /** Size of the initial stack mapped below {@link #stackTop(int)}. */
+    public static final long STACK_SIZE = 8L * 1024 * 1024;
 
     private final Memory memory;
     private final InputStream in;
@@ -40,7 +47,7 @@ public final class SyscallHandler {
     private long brkStart;
     private long brkCurrent;
     private long mmapNext;
-    private final boolean address32;
+    private final int addressBits;
     private final boolean darwin;
     private boolean halted;
     private int exitCode;
@@ -64,10 +71,10 @@ public final class SyscallHandler {
         this.out = out == null ? OutputStream.nullOutputStream() : out;
         this.err = err == null ? OutputStream.nullOutputStream() : err;
         this.trace = trace;
-        this.traceOut = trace ? new PrintStream(err, true) : null;
-        this.address32 = addressBits == 32;
+        this.traceOut = trace ? new PrintStream(this.err, true) : null;
+        this.addressBits = addressBits;
         this.darwin = darwin;
-        this.mmapNext = address32 ? MMAP_BASE_32 : MMAP_BASE;
+        this.mmapNext = addressBits == 32 ? MMAP_BASE_32 : MMAP_BASE;
     }
 
     public static long stackTop() {
@@ -79,6 +86,20 @@ public final class SyscallHandler {
             return 0xFFF0L;
         }
         return addressBits == 32 ? STACK_TOP_32 : STACK_TOP;
+    }
+
+    /** True when the guest uses Darwin system call conventions instead of Linux ones. */
+    public boolean isDarwin() {
+        return darwin;
+    }
+
+    /**
+     * True when a {@link #dispatch} result is a negated errno value. Linux on
+     * PowerPC and Darwin report errors in a flag with a positive errno, so
+     * those CPUs convert the result.
+     */
+    public static boolean isError(long result) {
+        return result < 0 && result >= -MAX_ERRNO;
     }
 
     public boolean isHalted() {
@@ -117,6 +138,8 @@ public final class SyscallHandler {
             };
         } catch (MemoryFault fault) {
             return -EFAULT;
+        } catch (GuestMemoryLimitException limit) {
+            return -ENOMEM;
         }
     }
 
@@ -178,7 +201,7 @@ public final class SyscallHandler {
                 default -> OP_UNKNOWN;
             };
         }
-        if (arch == Arch.ARM32) {
+        if (arch == Arch.ARM32 || arch == Arch.PI32V2) {
             return switch ((int) number) {
                 case 1 -> OP_EXIT;
                 case 3 -> OP_READ;
@@ -198,36 +221,10 @@ public final class SyscallHandler {
                 case 4 -> OP_WRITE;
                 case 6 -> OP_CLOSE;
                 case 45 -> OP_BRK;
+                case 90 -> OP_MMAP;
                 case 91 -> OP_MUNMAP;
-                case 192 -> OP_MMAP;
+                case 192 -> arch == Arch.PPC32 ? OP_MMAP : OP_UNKNOWN; // mmap2 is 32-bit only
                 case 234 -> OP_EXIT_GROUP;
-                default -> OP_UNKNOWN;
-            };
-        }
-        if (arch == Arch.PI32V2) {
-            return switch ((int) number) {
-                case 1 -> OP_EXIT;
-                case 3 -> OP_READ;
-                case 4 -> OP_WRITE;
-                case 6 -> OP_CLOSE;
-                case 45 -> OP_BRK;
-                case 91 -> OP_MUNMAP;
-                case 192 -> OP_MMAP;
-                case 248 -> OP_EXIT_GROUP;
-                default -> OP_UNKNOWN;
-            };
-        }
-        if (arch == Arch.XTENSA) {
-            // Linux Xtensa uses asm-generic numbers for these calls.
-            return switch ((int) number) {
-                case 57 -> OP_CLOSE;
-                case 63 -> OP_READ;
-                case 64 -> OP_WRITE;
-                case 93 -> OP_EXIT;
-                case 94 -> OP_EXIT_GROUP;
-                case 214 -> OP_BRK;
-                case 215 -> OP_MUNMAP;
-                case 222 -> OP_MMAP;
                 default -> OP_UNKNOWN;
             };
         }
@@ -283,7 +280,7 @@ public final class SyscallHandler {
         }
         long remaining = count;
         long address = buffer;
-        byte[] chunk = new byte[64 * 1024];
+        byte[] chunk = new byte[(int) Math.min(count, 64 * 1024)];
         try {
             while (remaining > 0) {
                 int n = (int) Math.min(remaining, chunk.length);
@@ -307,37 +304,69 @@ public final class SyscallHandler {
         if (length <= 0) {
             return -EINVAL;
         }
-        boolean anonymous = (flags & MAP_ANONYMOUS) != 0;
+        boolean anonymous = (flags & (darwin ? MAP_ANONYMOUS_DARWIN : MAP_ANONYMOUS)) != 0;
         if (!anonymous) {
             return -ENOSYS; // file-backed mappings are not supported
         }
         long size = Memory.alignUp(length);
-        if (size < 0) {
+        if (size < 0 || size > Memory.MAX_MAPPED_BYTES) {
             return -ENOMEM;
         }
+        long limit = mappingLimit();
         long base;
-        if ((flags & MAP_FIXED) != 0 && addr != 0) {
-            base = Memory.alignDown(addr);
+        if ((flags & MAP_FIXED) != 0) {
+            base = addr;
+            if ((base & Memory.PAGE_MASK) != 0) {
+                return -EINVAL;
+            }
+            long top = addressBits == 64 ? Long.MAX_VALUE : 1L << addressBits;
+            if (base < 0 || size > top - base) {
+                return -ENOMEM;
+            }
         } else {
             base = mmapNext;
-            mmapNext += size + Memory.PAGE_SIZE; // guard page between mappings
-        }
-        if (base < 0 || base + size < base) {
-            return -ENOMEM;
-        }
-        if (address32 && base + size > 0x1_0000_0000L) {
-            return -ENOMEM;
+            for (long page = base; page < base + size; page += Memory.PAGE_SIZE) {
+                if (size > limit - base) {
+                    return -ENOMEM;
+                }
+                if (memory.isMapped(page)) { // skip the program image and fixed mappings
+                    base = page + Memory.PAGE_SIZE;
+                }
+            }
         }
         memory.mapRegion(base, size);
+        memory.zero(base, size); // MAP_FIXED may replace existing contents
+        if ((prot & PROT_EXEC) != 0) {
+            memory.markExecutable(base, size);
+        }
+        if ((flags & MAP_FIXED) == 0) {
+            mmapNext = base + size + Memory.PAGE_SIZE; // guard page between mappings
+        }
         return base;
     }
 
+    /** First address that automatic mappings and the heap may not reach. */
+    private long mappingLimit() {
+        // 16-bit guests share 64 KiB with their stack, so only its last page is reserved.
+        return addressBits == 16 ? 0x1_0000 - Memory.PAGE_SIZE : stackTop(addressBits) - STACK_SIZE;
+    }
+
     private long brk(long addr) {
-        if (addr == 0 || addr < brkStart) {
+        long limit = mappingLimit();
+        long mmapBase = addressBits == 32 ? MMAP_BASE_32 : MMAP_BASE;
+        if (brkStart <= mmapBase) {
+            limit = Math.min(limit, mmapBase);
+        }
+        if (addr < brkStart || addr > limit) {
             return brkCurrent;
         }
         if (addr > brkCurrent) {
-            memory.mapRegion(brkCurrent, addr - brkCurrent);
+            try {
+                memory.mapRegion(brkCurrent, addr - brkCurrent);
+            } catch (GuestMemoryLimitException e) {
+                return brkCurrent; // Linux reports failure by leaving the break unchanged
+            }
+            memory.zero(brkCurrent, addr - brkCurrent); // the heap may have shrunk before
         }
         brkCurrent = addr;
         return brkCurrent;

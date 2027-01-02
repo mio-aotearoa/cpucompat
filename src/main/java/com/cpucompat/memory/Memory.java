@@ -24,6 +24,11 @@ public final class Memory {
     private static final VarHandle INT_BE = MethodHandles.byteArrayViewVarHandle(int[].class, ByteOrder.BIG_ENDIAN);
     private static final VarHandle LONG_BE = MethodHandles.byteArrayViewVarHandle(long[].class, ByteOrder.BIG_ENDIAN);
 
+    /** Upper bound on mapped bytes, so a guest cannot exhaust the host heap. */
+    public static final long MAX_MAPPED_BYTES =
+            Math.max(64L << 20, Runtime.getRuntime().maxMemory() / 4 * 3);
+    private static final long MAX_PAGES = MAX_MAPPED_BYTES >>> PAGE_SHIFT;
+
     private final Map<Long, byte[]> pages = new HashMap<>();
     private final Map<Long, Long> executablePageVersions = new HashMap<>();
     private static final int PAGE_CACHE_SIZE = 1024;
@@ -62,6 +67,11 @@ public final class Memory {
         if (Long.compareUnsigned(last, first) < 0) {
             throw new IllegalArgumentException("region wraps address space");
         }
+        long count = last - first + 1;
+        if (count > MAX_PAGES || (count > MAX_PAGES - pages.size()
+                && count - mappedPages(first, last) > MAX_PAGES - pages.size())) {
+            throw new GuestMemoryLimitException(size);
+        }
         for (long page = first; ; page++) {
             pages.computeIfAbsent(page, k -> new byte[PAGE_SIZE]);
             if (page == last) {
@@ -70,8 +80,32 @@ public final class Memory {
         }
     }
 
+    private long mappedPages(long first, long last) {
+        long mapped = 0;
+        for (long page = first; page <= last; page++) {
+            if (pages.containsKey(page)) {
+                mapped++;
+            }
+        }
+        return mapped;
+    }
+
     public boolean isMapped(long address) {
         return pages.containsKey(address >>> PAGE_SHIFT);
+    }
+
+    /** Fills a mapped region with zero bytes. */
+    public void zero(long start, long size) {
+        long done = 0;
+        while (done < size) {
+            long current = start + done;
+            byte[] p = page(current, true, 1);
+            int inPage = (int) (current & PAGE_MASK);
+            int chunk = (int) Math.min(size - done, PAGE_SIZE - inPage);
+            java.util.Arrays.fill(p, inPage, inPage + chunk, (byte) 0);
+            bumpCodeVersion(current);
+            done += chunk;
+        }
     }
 
     public void markExecutable(long start, long size) {
