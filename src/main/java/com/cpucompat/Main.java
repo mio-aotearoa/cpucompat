@@ -57,6 +57,11 @@ public final class Main {
     }
 
     static int run(String[] args, PrintStream out, PrintStream err) {
+        for (String a : args) {
+            if (a.equals("-kernel") || a.equals("--system")) {
+                return SystemEmulator.run(args, out, err);
+            }
+        }
         Session session;
         try {
             session = Session.open(args, out, err);

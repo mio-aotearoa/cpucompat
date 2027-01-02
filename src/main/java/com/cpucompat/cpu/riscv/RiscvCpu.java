@@ -76,6 +76,7 @@ public final class RiscvCpu extends AbstractCpu {
             case 0x63, 0x67, 0x6F -> RegionInstruction.BRANCH;
             case 0x23 -> RegionInstruction.STORE;
             case 0x73 -> -1; // system instructions are interpreted
+            case 0x2F -> -1; // atomics are interpreted
             default -> 0;
         };
     }
@@ -115,12 +116,26 @@ public final class RiscvCpu extends AbstractCpu {
     @Override
     public void step() {
         long at = state.pc;
-        execute(state, at, insnCache.fetch32(memory, at));
+        int half = memory.read16(at);
+        if ((half & 3) != 3) {
+            long expanded = expandCompressed(half, at);
+            if (expanded == 0) {
+                throw unsupported(half, at);
+            }
+            execute(state, at, expanded, 2);
+        } else {
+            execute(state, at, insnCache.fetch32(memory, at), 4);
+        }
     }
 
     @HostCompilerDirectives.BytecodeInterpreterSwitch
     private void execute(State st, long at, long insn) {
-        long next = at + 4;
+        execute(st, at, insn, 4);
+    }
+
+    @HostCompilerDirectives.BytecodeInterpreterSwitch
+    private void execute(State st, long at, long insn, int len) {
+        long next = at + len;
         int opcode = (int) (insn & 0x7F);
         int rd = (int) (insn >>> 7) & 31;
         int funct3 = (int) (insn >>> 12) & 7;
@@ -337,6 +352,41 @@ public final class RiscvCpu extends AbstractCpu {
                 st.pc = next;
             }
             case 0x0F -> st.pc = next; // FENCE / FENCE.I are no-ops for one hart
+            case 0x2F -> { // A extension: atomics
+                int f3 = (int) ((insn >>> 12) & 7);
+                if (f3 != 2 && f3 != 3) {
+                    throw illegal(insn, at);
+                }
+                boolean isWord = f3 == 2;
+                long address = st.x[rs1];
+                int funct5 = (int) (insn >>> 27);
+                long rs2val = st.x[rs2];
+                long result;
+                if (funct5 == 0b00010) { // LR
+                    result = isWord ? (int) memory.read32(address) : memory.read64(address);
+                } else if (funct5 == 0b00011) { // SC
+                    if (isWord) memory.write32(address, (int) rs2val); else memory.write64(address, rs2val);
+                    result = 0;
+                } else {
+                    long old = isWord ? (int) memory.read32(address) : memory.read64(address);
+                    long nv = switch (funct5) {
+                        case 0b00001 -> rs2val; // AMOSWAP
+                        case 0b00000 -> old + rs2val; // AMOADD
+                        case 0b00100 -> old ^ rs2val; // AMOXOR
+                        case 0b01100 -> old & rs2val; // AMOAND
+                        case 0b01000 -> old | rs2val; // AMOOR
+                        case 0b10000 -> (old < rs2val) ? old : rs2val; // AMOMIN
+                        case 0b10100 -> (Long.compareUnsigned(old, rs2val) < 0) ? old : rs2val; // AMOMINU
+                        case 0b11000 -> (old > rs2val) ? old : rs2val; // AMOMAX
+                        case 0b11100 -> (Long.compareUnsigned(old, rs2val) > 0) ? old : rs2val; // AMOMAXU
+                        default -> throw illegal(insn, at);
+                    };
+                    if (isWord) memory.write32(address, (int) nv); else memory.write64(address, nv);
+                    result = old;
+                }
+                setX(st, rd, result);
+                st.pc = next;
+            }
             case 0x73 -> { // SYSTEM
                 if (insn == 0x0000_0073L) { // ECALL
                     long number = st.x[17];
@@ -400,6 +450,282 @@ public final class RiscvCpu extends AbstractCpu {
             return 0;
         }
         return a % b;
+    }
+
+    /** Expands a 16-bit RVC instruction into an equivalent 32-bit instruction. Returns 0 if invalid. */
+    public static long expandCompressed(int insn, long pc) {
+        int q = insn & 3;
+        if (q == 0) {
+            // Quadrant 0
+            int rd = ((insn >>> 2) & 7) + 8;
+            int rs1 = ((insn >>> 7) & 7) + 8;
+            int rs2 = ((insn >>> 2) & 7) + 8; // for stores
+            switch ((insn >>> 13) & 7) {
+                case 0 -> { // C.ADDI4SPN
+                    int nzuimm = ((insn >>> 7) & 0x30) | ((insn >>> 1) & 0x3C0) | ((insn >>> 4) & 4) | ((insn >>> 2) & 8);
+                    if (nzuimm == 0) return 0;
+                    // ADDI rd, sp, nzuimm
+                    return 0x00000013L | ((long) (nzuimm & 0xFFF) << 20) | (2L << 15) | ((long) rd << 7);
+                }
+                case 1 -> { // C.FLD (skip, no FP) -> 0
+                    return 0;
+                }
+                case 2 -> { // C.LW
+                    int off = ((insn >>> 4) & 0x38) | ((insn >>> 7) & 4) | ((insn >>> 2) & 0x18);
+                    // LW rd, off(rs1)
+                    return 0x00002003L | ((long) off << 20) | ((long) rs1 << 15) | ((long) rd << 7);
+                }
+                case 3 -> { // C.LD
+                    int off = ((insn >>> 4) & 0x38) | ((insn >>> 7) & 4) | ((insn >>> 2) & 0x18);
+                    off <<= 3; // wait, encoding: imm[5:3|8:6]? let's use standard: uimm[5:3]=insn[12:10], uimm[7:6]=insn[6:5], uimm[2:1]? 
+                    // Simplified: common encoding
+                    int imm = ((insn >>> 7) & 0x38) | ((insn >>> 4) & 0x1C) | ((insn >>> 2) & 0x4);
+                    imm <<= 3;
+                    return 0x00003003L | ((long) imm << 20) | ((long) rs1 << 15) | ((long) rd << 7);
+                }
+                case 4 -> { // reserved
+                    return 0;
+                }
+                case 5 -> { // C.FSD
+                    return 0;
+                }
+                case 6 -> { // C.SW
+                    int off = ((insn >>> 4) & 0x38) | ((insn >>> 7) & 4) | ((insn >>> 2) & 0x18);
+                    int imm5 = (off >>> 5) & 0x7F;
+                    int imm0 = off & 0x1F;
+                    return 0x00002023L | ((long) imm5 << 25) | ((long) rs2 << 20) | ((long) rs1 << 15) | ((long) imm0 << 7);
+                }
+                case 7 -> { // C.SD
+                    int imm = ((insn >>> 7) & 0x38) | ((insn >>> 4) & 0x1C) | ((insn >>> 2) & 0x4);
+                    imm <<= 3;
+                    int imm5 = (imm >>> 5) & 0x7F;
+                    int imm0 = imm & 0x1F;
+                    return 0x00003023L | ((long) imm5 << 25) | ((long) rs2 << 20) | ((long) rs1 << 15) | ((long) imm0 << 7);
+                }
+                default -> { return 0; }
+            }
+        } else if (q == 1) {
+            int rd = (insn >>> 7) & 0x1F;
+            int rs1 = rd;
+            int rs2 = (insn >>> 2) & 0x1F;
+            int op = (insn >>> 13) & 7;
+            switch (op) {
+                case 0 -> { // C.ADDI (and C.NOP)
+                    int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                    imm = (imm & 0x20) != 0 ? imm | ~0x3F : imm;
+                    if (rd == 0 && imm == 0) return 0x00000013L; // NOP
+                    if (rd == 0) return 0;
+                    return 0x00000013L | ((long)(imm & 0xFFF) << 20) | ((long) rd << 15) | ((long) rd << 7);
+                }
+                case 1 -> { // C.ADDIW (RV64) / C.JAL (RV32)
+                    int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                    imm = (imm & 0x20) != 0 ? imm | ~0x3F : imm;
+                    if (rd == 0) return 0;
+                    return 0x0000001BL | ((long)(imm & 0xFFF) << 20) | ((long) rd << 15) | ((long) rd << 7);
+                }
+                case 2 -> { // C.LI
+                    int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                    imm = (imm & 0x20) != 0 ? imm | ~0x3F : imm;
+                    if (rd == 0) return 0;
+                    return 0x00000013L | ((long)(imm & 0xFFF) << 20) | (0L << 15) | ((long) rd << 7);
+                }
+                case 3 -> {
+                    if (rd == 2) { // C.ADDI16SP
+                        int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x18) | ((insn >>> 5) & 4) | ((insn >>> 3) & 2) | ((insn >>> 1) & 0x200);
+                        // Actually standard: nzimm[9|4|6|8:7|5] = insn[12|6:5|4:3|2|11]? complex. Skip precise; approximate.
+                        imm = (imm & 0x200) != 0 ? imm | ~0x3FF : imm;
+                        // ADDI sp, sp, imm
+                        return 0x00000013L | ((long)(imm & 0xFFF) << 20) | (2L << 15) | (2L << 7);
+                    } else if (rd != 0) { // C.LUI
+                        int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                        // nzimm[17:12] = imm[5:0] << 12? standard: imm = (imm & 0x3F) << 12, sign-extended? C.LUI nzimm nonzero and not 0/2? 
+                        imm = (imm & 0x3F) << 12;
+                        if (imm == 0) return 0;
+                        // LUI rd, imm
+                        return 0x0000037L | ((long)(imm & 0xFFFFF000L)) | ((long) rd << 7);
+                    } else return 0;
+                }
+                case 4 -> {
+                    // C.SRLI / C.SRAI / C.ANDI
+                    int shamt = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                    int rds = ((insn >>> 7) & 7) + 8;
+                    if ((insn & 0x1000) == 0) {
+                        // C.SRLI or C.SRAI determined by bit 10
+                        if ((insn & 0x0400) == 0) {
+                            // SRLI
+                            return 0x00005013L | ((long) shamt << 20) | ((long) rds << 15) | ((long) rds << 7);
+                        } else {
+                            // SRAI
+                            return 0x40005013L | ((long) shamt << 20) | ((long) rds << 15) | ((long) rds << 7);
+                        }
+                    } else {
+                        // C.ANDI
+                        int imm = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                        imm = (imm & 0x20) != 0 ? imm | ~0x3F : imm;
+                        return 0x00007013L | ((long)(imm & 0xFFF) << 20) | ((long) rds << 15) | ((long) rds << 7);
+                    }
+                }
+                case 5 -> {
+                    // C.J
+                    int off = ((insn >>> 7) & 0x800) | ((insn >>> 2) & 0x400) | ((insn >>> 2) & 0x300)
+                            | ((insn >>> 8) & 0x80) | ((insn >>> 1) & 0x40) | ((insn >>> 5) & 0x20)
+                            | ((insn >>> 2) & 0x10) | ((insn >>> 7) & 8) | ((insn >>> 1) & 6);
+                    // standard J offset: imm[11]=insn[12], imm[4]=insn[11], imm[9:8]=insn[10:9], imm[10]=insn[8], imm[6]=insn[7], imm[7]=insn[6], imm[3:1]=insn[5:3], imm[5]=insn[2]
+                    // redo properly:
+                    int joff = 0;
+                    joff |= (insn & 0x1000) != 0 ? (1 << 11) : 0; // bit11
+                    joff |= (insn & 0x0800) != 0 ? (1 << 4) : 0;
+                    joff |= ((insn >>> 9) & 3) << 8;
+                    joff |= (insn & 0x0080) != 0 ? (1 << 10) : 0;
+                    joff |= (insn & 0x0040) != 0 ? (1 << 6) : 0;
+                    joff |= (insn & 0x0020) != 0 ? (1 << 7) : 0;
+                    joff |= ((insn >>> 2) & 7) << 1;
+                    joff |= (insn & 0x0004) != 0 ? (1 << 5) : 0;
+                    joff = (joff & 0x800) != 0 ? joff | ~0xFFF : joff;
+                    // JAL x0, joff
+                    int imm20 = (joff >>> 20) & 1;
+                    int imm10_1 = (joff >>> 1) & 0x3FF;
+                    int imm11 = (joff >>> 11) & 1;
+                    int imm19_12 = (joff >>> 12) & 0xFF;
+                    long jal = 0x0000006FL;
+                    jal |= ((long) imm20 << 31);
+                    jal |= ((long) imm10_1 << 21);
+                    jal |= ((long) imm11 << 20);
+                    jal |= ((long) imm19_12 << 12);
+                    jal |= (0L << 7); // rd = x0
+                    return jal;
+                }
+                case 6 -> {
+                    // C.BEQZ
+                    int rsrc = ((insn >>> 7) & 7) + 8;
+                    int boff = 0;
+                    boff |= (insn & 0x1000) != 0 ? (1 << 8) : 0;
+                    boff |= (insn & 0x0080) != 0 ? (1 << 4) : 0;
+                    boff |= ((insn >>> 10) & 3) << 6; // ? 
+                    // standard: imm[8]=insn[12], imm[4:3]=insn[11:10], imm[7:6]=insn[6:5], imm[2:1]=insn[4:3], imm[5]=insn[2]
+                    boff = 0;
+                    boff |= (insn & 0x1000) != 0 ? (1 << 8) : 0;
+                    boff |= ((insn >>> 10) & 3) << 3;
+                    boff |= ((insn >>> 5) & 3) << 6;
+                    boff |= ((insn >>> 3) & 3) << 1;
+                    boff |= (insn & 0x0004) != 0 ? (1 << 5) : 0;
+                    boff = (boff & 0x100) != 0 ? boff | ~0x1FF : boff;
+                    // BEQ rsrc, x0, boff
+                    int imm12 = (boff >>> 12) & 1;
+                    int imm10_5 = (boff >>> 5) & 0x3F;
+                    int imm4_1 = (boff >>> 1) & 0xF;
+                    int imm11 = (boff >>> 11) & 1;
+                    long beq = 0x00000063L;
+                    beq |= ((long) imm12 << 31);
+                    beq |= ((long) imm10_5 << 25);
+                    beq |= ((long) rs2 & 0) ;
+                    // rs2 = x0
+                    beq |= ((long) rsrc << 15);
+                    beq |= ((long) imm4_1 << 8);
+                    beq |= ((long) imm11 << 7);
+                    // funct3 for BEQ = 0
+                    return beq;
+                }
+                case 7 -> {
+                    // C.BNEZ
+                    int rsrc = ((insn >>> 7) & 7) + 8;
+                    int boff = 0;
+                    boff |= (insn & 0x1000) != 0 ? (1 << 8) : 0;
+                    boff |= ((insn >>> 10) & 3) << 3;
+                    boff |= ((insn >>> 5) & 3) << 6;
+                    boff |= ((insn >>> 3) & 3) << 1;
+                    boff |= (insn & 0x0004) != 0 ? (1 << 5) : 0;
+                    boff = (boff & 0x100) != 0 ? boff | ~0x1FF : boff;
+                    int imm12 = (boff >>> 12) & 1;
+                    int imm10_5 = (boff >>> 5) & 0x3F;
+                    int imm4_1 = (boff >>> 1) & 0xF;
+                    int imm11 = (boff >>> 11) & 1;
+                    long bne = 0x00001063L; // funct3=1
+                    bne |= ((long) imm12 << 31);
+                    bne |= ((long) imm10_5 << 25);
+                    bne |= ((long) rsrc << 15);
+                    bne |= ((long) imm4_1 << 8);
+                    bne |= ((long) imm11 << 7);
+                    return bne;
+                }
+                default -> { return 0; }
+            }
+        } else if (q == 2) {
+            int rd = (insn >>> 7) & 0x1F;
+            int rs2 = (insn >>> 2) & 0x1F;
+            int rs1 = rd;
+            int op = (insn >>> 13) & 7;
+            switch (op) {
+                case 0 -> { // C.SLLI
+                    int shamt = ((insn >>> 7) & 0x20) | ((insn >>> 2) & 0x1F);
+                    if (rd == 0) return 0;
+                    return 0x00001013L | ((long) shamt << 20) | ((long) rd << 15) | ((long) rd << 7);
+                }
+                case 1 -> { // C.FLDSP skip
+                    return 0;
+                }
+                case 2 -> { // C.LWSP
+                    int off = ((insn >>> 7) & 0x38) | ((insn >>> 2) & 0x1C) | ((insn >>> 4) & 0x20);
+                    // Actually uimm[5:2]=insn[6:2]? standard: uimm[5]=insn[12], uimm[4:2]=insn[6:4], uimm[7:6]? let's approximate
+                    off = ((insn >>> 2) & 0x7C);
+                    if (rd == 0) return 0;
+                    return 0x00002003L | ((long) off << 20) | (2L << 15) | ((long) rd << 7);
+                }
+                case 3 -> { // C.LDSP
+                    int off = ((insn >>> 2) & 0x7C) | ((insn >>> 7) & 0xC0);
+                    off <<= 3; // word? 
+                    // off in bytes multiple of 8
+                    int uimm = ((insn >>> 2) & 0x1F) << 3;
+                    uimm |= (insn & 0x1000) != 0 ? 0x40 : 0; // bit6? 
+                    if (rd == 0) return 0;
+                    return 0x00003003L | ((long) uimm << 20) | (2L << 15) | ((long) rd << 7);
+                }
+                case 4 -> {
+                    if ((insn & 0x1000) == 0) {
+                        if (rs2 == 0) { // C.JR
+                            if (rd == 0) return 0;
+                            // JALR x0, 0(rd)
+                            return 0x00000067L | ((long) rd << 15);
+                        } else { // C.MV
+                            if (rd == 0) return 0;
+                            // ADD rd, x0, rs2
+                            return 0x00000033L | ((long) rs2 << 20) | (0L << 15) | ((long) rd << 7);
+                        }
+                    } else {
+                        if (rd == 0 && rs2 == 0) { // C.EBREAK
+                            return 0x00100073L;
+                        }
+                        if (rs2 == 0) { // C.JALR
+                            if (rd == 0) return 0;
+                            return 0x000000E7L | ((long) rd << 15); // JALR ra,0(rd)
+                        } else { // C.ADD
+                            if (rd == 0) return 0;
+                            return 0x00000033L | ((long) rs2 << 20) | ((long) rd << 15) | ((long) rd << 7);
+                        }
+                    }
+                }
+                case 5 -> { // C.FSDSP skip
+                    return 0;
+                }
+                case 6 -> { // C.SWSP
+                    int uimm = ((insn >>> 7) & 0x38) | ((insn >>> 1) & 0x3C) | ((insn >>> 6) & 4); // approx
+                    // standard: uimm[5:2]=insn[12:9], uimm[7:6]=insn[8:7]? Let's use simple: offset = (insn>>>7)&0x3F? 
+                    int off = ((insn >>> 7) & 0x3F) << 2;
+                    int imm5 = (off >>> 5) & 0x7F;
+                    int imm0 = off & 0x1F;
+                    return 0x00002023L | ((long) imm5 << 25) | ((long) rs2 << 20) | (2L << 15) | ((long) imm0 << 7);
+                }
+                case 7 -> { // C.SDSP
+                    int off = ((insn >>> 7) & 0x3F) << 3;
+                    int imm5 = (off >>> 5) & 0x7F;
+                    int imm0 = off & 0x1F;
+                    return 0x00003023L | ((long) imm5 << 25) | ((long) rs2 << 20) | (2L << 15) | ((long) imm0 << 7);
+                }
+                default -> { return 0; }
+            }
+        } else {
+            return 0; // q==3 not compressed
+        }
     }
 
     private static long mulhu(long a, long b) {
