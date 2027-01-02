@@ -444,10 +444,13 @@ Set `BENCH_QEMU_SYSTEM=0` or `BENCH_QEMU_USER=0` to skip those runs.
 `BENCH_ITERATIONS` controls the CoreMark iteration count and defaults to 2000.
 CoreMark's official reporting rules require a run of at least ten seconds.
 
-The shell benchmark uses `JAVA` (default `java`) and runs `cpucompat` through
-`BenchmarkMain` when the launcher is `java -jar` or the built jar exists. Set
-`JAVA=/path/to/graalvm/bin/java` to use a GraalVM JDK. Other launchers still
-start a new process for each run.
+Both benchmark scripts need a GraalVM JDK so that Truffle compiles the hot guest
+code. They use `JAVA` when set, else `target/graalvm/bin/java`, else
+`GRAALVM_HOME/bin/java`, else `java` in `PATH`; the selected JDK must report
+`GraalVM` in `java -version`. Set `JAVA=/path/to/graalvm/bin/java` to choose one
+explicitly. The shell benchmark runs `cpucompat` through `BenchmarkMain` when the
+launcher is `java -jar` or the built jar exists. Other launchers still start a
+new process for each run.
 
 `BenchmarkMain` runs all warm-up and measured executions in one Truffle context:
 

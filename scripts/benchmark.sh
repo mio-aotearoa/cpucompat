@@ -5,9 +5,21 @@
 set -euo pipefail
 
 ZIG=${ZIG:-zig}
-JAVA=${JAVA:-java}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 OUT="$ROOT/target/bench"
+if [ -z "${JAVA:-}" ]; then
+    if [ -x "$ROOT/target/graalvm/bin/java" ]; then
+        JAVA="$ROOT/target/graalvm/bin/java"
+    elif [ -n "${GRAALVM_HOME:-}" ] && [ -x "$GRAALVM_HOME/bin/java" ]; then
+        JAVA="$GRAALVM_HOME/bin/java"
+    else
+        JAVA=java
+    fi
+fi
+if ! "$JAVA" -version 2>&1 | grep -q 'GraalVM'; then
+    echo "benchmark needs a GraalVM JDK; set JAVA=/path/to/graalvm/bin/java or link target/graalvm" >&2
+    exit 2
+fi
 ARCHS=${ARCHS-"x86_64 x86_32 aarch64 arm riscv64 riscv32 ppc"}
 if [ -n "${COREMARK_SRC:-}" ]; then
     COREMARK=$COREMARK_SRC

@@ -73,23 +73,45 @@ def find_zig() -> Path:
     raise SystemExit("zig not found; set ZIG to the Zig executable")
 
 
+def is_graalvm(java: Path) -> bool:
+    try:
+        proc = subprocess.run(
+            [str(java), "-version"], stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True,
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0 and "GraalVM" in proc.stdout
+
+
 def find_java() -> Path:
     value = os.environ.get("JAVA")
     if value:
         path = Path(value)
-        if path.exists():
-            return path
+        candidates = [path] if path.exists() else []
         found = shutil.which(value)
         if found:
-            return Path(found)
-        raise SystemExit(f"JAVA not found: {value}")
-    preferred = ROOT / "target" / "graalvm" / "bin" / "java"
-    if preferred.exists():
-        return preferred
-    found = shutil.which("java")
-    if found:
-        return Path(found)
-    raise SystemExit("java not found; set JAVA to a GraalVM CE java executable")
+            candidates.append(Path(found))
+        if not candidates:
+            raise SystemExit(f"JAVA not found: {value}")
+        java = candidates[0]
+    else:
+        candidates = [ROOT / "target" / "graalvm" / "bin" / "java"]
+        graalvm_home = os.environ.get("GRAALVM_HOME")
+        if graalvm_home:
+            candidates.append(Path(graalvm_home) / "bin" / "java")
+        found = shutil.which("java")
+        if found:
+            candidates.append(Path(found))
+        java = next((path for path in candidates if path.exists()), None)
+        if java is None:
+            raise SystemExit("java not found; set JAVA to a GraalVM CE java executable")
+    if not is_graalvm(java):
+        raise SystemExit(
+            f"{java} is not a GraalVM JDK; set JAVA=/path/to/graalvm/bin/java "
+            "or link target/graalvm"
+        )
+    return java
 
 
 def run_checked(command: list[str], cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
@@ -229,7 +251,10 @@ def java_version(java: Path) -> str:
     proc = subprocess.run([str(java), "-version"], stdout=subprocess.PIPE,
                           stderr=subprocess.STDOUT, text=True)
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
-    return lines[0] if lines else "unknown"
+    if not lines:
+        return "unknown"
+    runtime = next((line for line in lines if "GraalVM" in line), None)
+    return f"{lines[0]} ({runtime})" if runtime else lines[0]
 
 
 def write_report(
